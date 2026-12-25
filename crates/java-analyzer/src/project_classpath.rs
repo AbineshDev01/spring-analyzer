@@ -4,9 +4,9 @@
 //!
 //! 请求要用到导入好的工程模型：导入还没完成时由主循环先存起来，导入完再回复。
 
-use std::path::Path;
+use std::{collections::HashSet, path::Path};
 
-use base_db::{ModuleId, ProjectGraph, SourceRootKind};
+use base_db::{DependencyTarget, ModuleId, ProjectGraph, Scope, SourceRootKind};
 use lsp_server::ErrorCode;
 use lsp_types::Url;
 use serde::{Deserialize, Serialize};
@@ -33,6 +33,12 @@ struct ProjectClasspath {
     /// 工程模型里没有模块路径的概念：总是空的，留给以后
     module_paths: Vec<String>,
     output_dirs: Vec<String>,
+    /// 这次 scope 的编译要用的源码根（`runtime` 是主源码根和生成的源码，`test` 再加测试源码根）。
+    /// 客户端增量编译（javac）时用
+    source_roots: Vec<String>,
+    /// 按顺序编译就能得到这次 scope 的全部输出：（传递）依赖的工作区模块在前，请求的模块自己在最后。
+    /// 还没编译过的模块也在里面（`classPaths` 里没有它们）
+    build_order: Vec<BuildStep>,
     jdk_home: Option<String>,
     /// `jdkHome` 的特性版本号
     jdk_version: Option<u32>,
@@ -43,6 +49,57 @@ struct ProjectClasspath {
     /// JDK 版本低于这个模块（按 `scope`）的语言级别时给出的提示，客户端可以展示给用户；
     /// 没有问题时为 `null`
     jdk_warning: Option<String>,
+}
+
+/// 编译的一步：`runtime` 编译模块的主源码，`test` 编译测试源码（同一模块的 `runtime` 总在它前面）。
+/// 客户端用 `projectRoot` 和 `scope` 再发一次本请求就得到编译这一步要的类路径和源码根。
+#[derive(Serialize, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+struct BuildStep {
+    module: String,
+    project_root: String,
+    scope: &'static str,
+}
+
+fn scope_name(test: bool) -> &'static str {
+    if test {
+        "test"
+    } else {
+        "runtime"
+    }
+}
+
+/// 后序遍历依赖。主代码和测试代码是两个节点：core 的测试可以依赖 testkit，testkit 又依赖 core 的主代码。
+fn add_build_steps(
+    graph: &ProjectGraph,
+    module: ModuleId,
+    test: bool,
+    visited: &mut HashSet<(ModuleId, bool)>,
+    steps: &mut Vec<BuildStep>,
+) {
+    if !visited.insert((module, test)) {
+        return;
+    }
+    if test {
+        add_build_steps(graph, module, false, visited, steps);
+    }
+    let data = graph.module(module);
+    for dep in &data.dependencies {
+        // provided 不传递到类路径上，但编译这个模块时要用
+        if dep.scope == Scope::Test && !test {
+            continue;
+        }
+        match dep.target {
+            DependencyTarget::Module(id) => add_build_steps(graph, id, false, visited, steps),
+            DependencyTarget::ModuleTests(id) => add_build_steps(graph, id, true, visited, steps),
+            DependencyTarget::Library(_) => {}
+        }
+    }
+    steps.push(BuildStep {
+        module: data.name.clone(),
+        project_root: path_string(&data.root),
+        scope: scope_name(test),
+    });
 }
 
 fn path_string(path: &Path) -> String {
@@ -129,10 +186,12 @@ pub fn handle(
         )),
         _ => None,
     };
+    let mut build_order = Vec::new();
+    add_build_steps(graph, module, test, &mut HashSet::new(), &mut build_order);
     let result = ProjectClasspath {
         module: data.name.clone(),
         project_root: path_string(&data.root),
-        scope: if test { "test" } else { "runtime" },
+        scope: scope_name(test),
         class_paths: class_path.entries.iter().map(|p| path_string(p)).collect(),
         module_paths: Vec::new(),
         output_dirs: class_path
@@ -140,6 +199,13 @@ pub fn handle(
             .iter()
             .map(|p| path_string(p))
             .collect(),
+        source_roots: data
+            .source_roots
+            .iter()
+            .filter(|root| test || root.kind != SourceRootKind::Test)
+            .map(|root| path_string(&root.path))
+            .collect(),
+        build_order,
         jdk_home: jdk.as_ref().map(|jdk| path_string(&jdk.home)),
         jdk_version: jdk.as_ref().map(|jdk| jdk.version),
         language_level: data.language_level,

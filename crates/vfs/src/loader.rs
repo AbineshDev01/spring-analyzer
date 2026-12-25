@@ -233,7 +233,19 @@ pub fn load_spring_configs(module_roots: &[PathBuf]) -> Vec<LoadedFile> {
     let mut paths = Vec::new();
     for root in module_roots {
         for dir in ["src/main/resources", "src/test/resources", "config"] {
-            collect_configs(&root.join(dir), 0, &mut paths);
+            let dir = root.join(dir);
+            collect_configs(&dir, 0, &mut paths);
+            for subdir in ["db/migration", "db/changelog"] {
+                collect_sql(&dir.join(subdir), &mut paths);
+            }
+            if let Ok(entries) = std::fs::read_dir(&dir) {
+                paths.extend(
+                    entries
+                        .flatten()
+                        .map(|entry| entry.path())
+                        .filter(|path| is_sql_schema(path)),
+                );
+            }
         }
         // 构建输出里只取元数据：复制过去的配置文件和源码里的是同一份
         for dir in METADATA_OUTPUT_DIRS {
@@ -257,6 +269,33 @@ pub fn load_spring_configs(module_roots: &[PathBuf]) -> Vec<LoadedFile> {
             Some(LoadedFile { path, text })
         })
         .collect()
+}
+
+fn collect_sql(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        if kind.is_dir() {
+            collect_sql(&entry.path(), out);
+        } else if kind.is_file() && entry.path().extension().is_some_and(|ext| ext == "sql") {
+            out.push(entry.path());
+        }
+    }
+}
+
+fn is_sql_schema(path: &Path) -> bool {
+    path.extension().is_some_and(|ext| ext == "sql")
+        && (path
+            .file_stem()
+            .and_then(|name| name.to_str())
+            .is_some_and(|stem| stem == "schema" || stem.starts_with("schema-"))
+            || ["db/migration", "db/changelog"]
+                .iter()
+                .any(|dir| path.ancestors().any(|parent| parent.ends_with(dir))))
 }
 
 fn collect_configs(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
@@ -295,7 +334,10 @@ pub fn is_editorconfig(path: &Path) -> bool {
 /// 作为资源文件交给分析器的非 Java 文件：Spring 配置、配置元数据、`lombok.config`
 /// 和 `.editorconfig`。
 pub fn is_resource_file(path: &Path) -> bool {
-    is_spring_resource(path) || is_lombok_config(path) || is_editorconfig(path)
+    is_spring_resource(path)
+        || is_lombok_config(path)
+        || is_editorconfig(path)
+        || is_sql_schema(path)
 }
 
 /// 按目录生效的配置文件：`lombok.config`（Lombok 从源文件所在目录逐级往上找）和

@@ -630,6 +630,10 @@ pub const TOKEN_TYPES: &[&str] = &[
     "method",
     "keyword",
     "decorator",
+    "string",
+    "number",
+    "comment",
+    "operator",
 ];
 
 /// 图例里的修饰符，下标即位号。顺序与 [`HlMods`] 的位一致。
@@ -645,6 +649,10 @@ pub const TOKEN_MODIFIERS: &[&str] = &[
 fn token_type_index(tag: HlTag) -> u32 {
     let name = match tag {
         HlTag::Keyword => "keyword",
+        HlTag::String => "string",
+        HlTag::Number => "number",
+        HlTag::Comment => "comment",
+        HlTag::Operator => "operator",
         HlTag::Symbol(kind) => match kind {
             SymbolKind::Package => "namespace",
             SymbolKind::Class | SymbolKind::Record => "class",

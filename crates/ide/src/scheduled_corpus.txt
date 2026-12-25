@@ -1,0 +1,178 @@
+I	0
+I	0 0 0 * *
+I	0 0 0 * * * *
+I	0 0 05L * 6L
+I	0 0 0bL * 6L
+I	0 0 0 L,* 6L
+I	0 0?0 L * 6L
+I	0-0 0 L * 6L
+I	0 0 0 L * ,L
+I	0 0 12 * 0 *
+I	0 0 12 0 * *
+I	0 0 12 0W * *
+I	0 0 12 1,,2 * *
+I	0 0 12 * 13 *
+I	0 0 12 1W2 * *
+I	0 0 12 * 1,x *
+I	0 0 12 * * #2
+I	0 0 12 32 * *
+I	0 0 12 32W * *
+I	0 0 12 * * 5#
+I	0 0 12 5L * *
+I	0 0 12-6 * * MON
+I	0 0 12 * * 8
+I	0 0 12 * * 8L
+I	0 0 12 * * 9#1
+I	0 0 12 * 9-3 *
+I	0 0 12 * FOO *
+I	0 0 12 * JANUARY *
+I	0 0 12 L- * *
+I	0 0 12 * * L
+I	0 0 12 L3 * *
+I	0 0 12 L,W * *
+I	*/0 0 12 * * MON
+I	0 0 12 * * MONFRI
+I	0 0 12 * SEP-JUN *
+I	0 0 12 W * *
+I	0 0 24 * * MON
+I	0 030 L * 6L
+I	0 0 9-17/2 * * M-N-FRI
+I	0 0 9-17/2 * * MOL-FRI
+I	0 0 9-17/2 * * MON-F3I
+I	0 0 9-17/2 * * MON-F?I
+I	0 0 9-17/2 * * MON-FR*
+I	0 0 9-1M/2 * * MON-FRI
+I	0 0 9-?7/2 * * MON-FRI
+I	0 0 9-77/2 * * MON-FRI
+I	0 0 ? L * 6L
+I	010 0 L * 6L
+I	0 60 12 * * MON
+I	0 / 9-17/2 * * MON-FRI
+I	-1 0 12 * * MON
+I	1,x 0 12 * * MON
+I	2147483647 * * * * *
+I	2147483648 * * * * *
+I	30 */5 *4* JAN-DEC 1-7
+I	30 */5a* * JAN-DEC 1-7
+I	30 */5 * * /AN-DEC 1-7
+I	30 */5 * * bAN-DEC 1-7
+I	30 */5 * * J2N-DEC 1-7
+I	30 */5 * * J3N-DEC 1-7
+I	30 */5 * * JAa-DEC 1-7
+I	30 */5 * * JAN-DE3 1-7
+I	30 */5 * * JAN-DE9 1-7
+I	30 */5 * * JAN-DEC81-7
+I	30 */5 * * JAN-DEC 8-7
+I	3M */5 * * JAN-DEC 1-7
+I	5-3 0 12 * * MON
+I	60 0 12 * * MON
+I	999999999999 * * * * *
+I	a 0 12 * * MON
+I	@bogus
+V	  0 0 0 * * *
+V	0  0 0 * * *
+V	0 0 0 * * *
+V	0 0 0,12 * * MON
+V	0 0 0 8 * 6L
+V	0 0 0 L * 5L
+V	0 0 0 L * 6L
+V	0 0 0 L 7 6L
+V	0 0 0 L * 7L
+V	0 0 0 * * MON
+V	0 0 12 * * *
+V	0 0 12 * * ?
+V	0 0 12 ? * *
+V	0 0 12 * * 0
+V	0 0 12 * * 0L
+V	0 0 12 * 1 *
+V	0 0 12 1 * *
+V	0 0 12 1-15 * *
+V	0 0 12 * 12 *
+V	0 0 12 * * 1-5
+V	0 0 12 1/5 * *
+V	0 0 12 15 JAN *
+V	0 0 12 15 JAN ?
+V	0 0 12 15 JAN 6L
+V	0 0 12 15 JAN FRI#3
+V	0 0 12 15 JAN MON
+V	0 0 12 15W * *
+V	0 0 12 * * 1-7/2
+V	0 0 12 1,L * *
+V	0 0 12 1W * *
+V	0 0 12 1W JAN *
+V	0 0 12 1W JAN ?
+V	0 0 12 1W JAN 6L
+V	0 0 12 1W JAN FRI#3
+V	0 0 12 1W JAN MON
+V	0 0 12 * * */2
+V	0 0 12 */2 * *
+V	0 0 12 * */3 *
+V	0 0 12 31 * *
+V	0 0 12 * * 6L
+V	0 0 12 * * 7
+V	0 0 12 * DEC *
+V	0 0 12 * * FRI#2
+V	0 0 12 * JAN *
+V	0 0 12 * JAN ?
+V	0 0 12 ? JAN *
+V	0 0 12 ? JAN ?
+V	0 0 12 * JAN 6L
+V	0 0 12 ? JAN 6L
+V	0 0 12 * JAN-DEC *
+V	0 0 12 * JAN FRI#3
+V	0 0 12 ? JAN FRI#3
+V	0 0 12 * JAN,JUL *
+V	0 0 12 * JAN MON
+V	0 0 12 ? JAN MON
+V	0 0 12 L * *
+V	0 0 12 ?,L * *
+V	0 0 12 L-3 * *
+V	0 0 12 L JAN *
+V	0 0 12 L JAN ?
+V	0 0 12 L JAN 6L
+V	0 0 12 L JAN FRI#3
+V	0 0 12 L JAN MON
+V	0 0 12 LW * *
+V	0 0 12 * * MON
+V	0 0 12 * * MON#1
+V	0 0 12 * * MON-FRI
+V	0 0 12 * * MON,SAT
+V	0 0 12 * * MON-WED,FRI
+V	0 0 12 * * SAT-SUN
+V	0 0 12 * * SUN/2
+V	0 0 12 * * SUN-FRI
+V	0 0 12 * * SUN-SAT
+V	0 0,15,30,45 12 * * MON
+V	0 0 23 * * MON
+V	0 0 2 L * 6L
+V	0 0 3-17/2 * * MON-FRI
+V	0 0 */4 * * MON
+V	0 0 9-17/2 * 1 MON-FRI
+V	0 0 9-17/2 * * MON-FRI
+V	0 0 9-17 * * MON
+V	0 */10 12 * * MON
+V	0 10-20/5 12 * * MON
+V	* 0 12 * * MON
+V	0,30 0 12 * * MON
+V	0 59 12 * * MON
+V	0-59/15 0 12 * * MON
+V	* 0 9-17/2 * * MON-FRI
+V	15/20 0 12 * * MON
+V	2 0 9-17/2 * * MON-FRI
+V	30 2/5 * * JAN-DEC 1-7
+V	30 */5 * * JAN-DEC 1-7
+V	*/5 0 12 * * MON
+V	50 */5 * * JAN-DEC 1-7
+V	5-10 0 12 * * MON
+V	59 0 12 * * MON
+V	*/60 0 12 * * MON
+V	8 0 9-17/2 * * MON-FRI
+V	@annually
+V	@daily
+V	@Daily
+V	@DAILY
+V	@hourly
+V	@midnight
+V	@monthly
+V	@weekly
+V	@yearly

@@ -353,7 +353,7 @@ fn aspect_order(
 
 /// 不带点的类型名在 pointcut 里的作用域：声明它的类所在的包和 `java.lang`（AspectJ 注解风格
 /// 切面的规则：import 不算）。
-fn scopes_of(db: &dyn Db, class: ClassId) -> Vec<String> {
+pub(crate) fn scopes_of(db: &dyn Db, class: ClassId) -> Vec<String> {
     let binary_name = class.binary_name(db);
     let mut scopes = Vec::new();
     if let Some((package, _)) = binary_name.rsplit_once('/') {
@@ -436,6 +436,9 @@ fn file_aspects(db: &dyn Db, file: SourceFile) -> Arc<Vec<Advice>> {
             };
             let Some(pointcut) = pointcut_text(annotation)
                 .and_then(|text| parse(&text).ok())
+                // 动态 designator（args/this/target/@args/@this/@target/bean）静态分析
+                // 无法精确匹配：和解析失败一样整条 advice 不产生标记。
+                .filter(|pointcut| !pointcut.has_dynamic_parts())
                 .and_then(|pointcut| scope_pointcut(db, class, pointcut))
             else {
                 continue;
@@ -495,6 +498,7 @@ fn file_pointcuts(db: &dyn Db, file: SourceFile) -> Arc<Vec<(String, SmolStr, Po
             };
             let Some(pointcut) = pointcut_text(annotation)
                 .and_then(|text| parse(&text).ok())
+                .filter(|pointcut| !pointcut.has_dynamic_parts())
                 .and_then(|pointcut| scope_pointcut(db, class, pointcut))
             else {
                 continue;
@@ -513,6 +517,71 @@ fn workspace_pointcuts(db: &dyn Db) -> Arc<Vec<(String, SmolStr, Pointcut)>> {
     for (_, file) in files.workspace_files() {
         db.unwind_if_revision_cancelled();
         res.extend(file_pointcuts(db, file).iter().cloned());
+    }
+    Arc::new(res)
+}
+
+/// `@Pointcut` 方法的声明信息：不解析表达式、不过滤，pointcut 表达式的补全 / 悬停 / 跳转用。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PointcutDef {
+    /// 声明类型的全限定名（点分）
+    pub(crate) owner: String,
+    pub(crate) name: SmolStr,
+    pub(crate) file: SourceFile,
+    /// 方法名的范围
+    pub(crate) name_range: TextRange,
+    /// 方法定义（跳转 / 悬停）
+    pub(crate) definition: Definition,
+}
+
+/// 文件里所有 `@Pointcut` 方法的声明信息。
+#[salsa::tracked]
+fn file_pointcut_defs(db: &dyn Db, file: SourceFile) -> Arc<Vec<PointcutDef>> {
+    let text: &str = file.text(db);
+    if !text.contains("@Pointcut") && !text.contains("aspectj.lang.annotation") {
+        return Arc::new(Vec::new());
+    }
+    let sema = Semantics::new(db);
+    let root = base_db::parse(db, file).syntax_node();
+    let mut res = Vec::new();
+    for decl in root.descendants().filter_map(ast::TypeDecl::cast) {
+        let Some(class) = sema.class_of_decl(file, &decl) else {
+            continue;
+        };
+        let Some(body) = decl.body() else {
+            continue;
+        };
+        for method in body.syntax().children().filter_map(ast::MethodDecl::cast) {
+            let Some(name) = method.name() else {
+                continue;
+            };
+            let list = resolved_annotations(db, &sema, file, method.syntax());
+            if find_annotation(&list, db, POINTCUT).is_none() {
+                continue;
+            }
+            let Some(method_id) = sema.method_of_decl(file, method.syntax()) else {
+                continue;
+            };
+            res.push(PointcutDef {
+                owner: class.qualified_name(db),
+                name: name.text(),
+                file,
+                name_range: name.syntax().text_range(),
+                definition: Definition::Method(method_id),
+            });
+        }
+    }
+    Arc::new(res)
+}
+
+/// 工作区里全部 `@Pointcut` 声明（不过滤）。
+#[salsa::tracked]
+pub(crate) fn workspace_pointcut_defs(db: &dyn Db) -> Arc<Vec<PointcutDef>> {
+    let files = workspace(db).files(db);
+    let mut res = Vec::new();
+    for (_, file) in files.workspace_files() {
+        db.unwind_if_revision_cancelled();
+        res.extend(file_pointcut_defs(db, file).iter().cloned());
     }
     Arc::new(res)
 }
@@ -684,7 +753,7 @@ fn workspace_join_points(db: &dyn Db) -> Arc<Vec<JoinPoint>> {
 
 /// 按点分的全限定名找类型；成员类也用点分（`com.a.Outer.Inner`），从右往左把点换成 `$`
 /// 依次试。不按简单名猜：不带点的名字已经按作用域补全了包名。
-fn class_by_name(db: &dyn Db, name: &str) -> Option<ClassId> {
+pub(crate) fn class_by_name(db: &dyn Db, name: &str) -> Option<ClassId> {
     if name.contains('*') || name.contains("..") || name.contains("[]") || name.contains('?') {
         return None;
     }

@@ -468,6 +468,11 @@ The debug adapter uses this project model when explicit paths are omitted.
   "classPaths": ["/abs/app/target/classes", "/abs/core/target/classes", "/home/u/.m2/repository/.../x.jar"],
   "modulePaths": [],
   "outputDirs": ["/abs/app/target/classes"],
+  "sourceRoots": ["/abs/app/src/main/java"],
+  "buildOrder": [
+    { "module": "core", "projectRoot": "/abs/core", "scope": "runtime" },
+    { "module": "app", "projectRoot": "/abs/app", "scope": "runtime" }
+  ],
   "jdkHome": "/abs/jdk",
   "jdkVersion": 17,
   "languageLevel": 17,
@@ -488,6 +493,16 @@ The debug adapter uses this project model when explicit paths are omitted.
   Build the project first so the output directories exist.
 - `outputDirs` lists the module's output paths from the project model, including paths
   that do not exist yet. `modulePaths` is currently empty.
+- `sourceRoots` lists the source roots compiled for this scope: main and generated
+  roots for `runtime`, plus the test roots for `test`. Clients that build before a
+  run (for example with `javac`) compile these.
+- `buildOrder` lists what to compile for this scope, dependencies first and the requested
+  module last. It covers every workspace module needed, including ones that were never
+  built and are therefore missing from `classPaths`. A `runtime` step compiles a module's
+  main sources and a `test` step its test sources (for the module itself or a `test-jar`
+  dependency); a module's `runtime` step always precedes its `test` step. For the class
+  path and source roots of a step, send this request with the step's `projectRoot` as
+  `uri` and its `scope`, after the earlier steps have been compiled.
 - `jdkHome` and `jdkVersion` come from the [selected JDK](configuration.md#jdk-selection).
   They are `null` when a JDK is unavailable. `jdkWarning` reports an older JDK than the
   requested language level and is otherwise `null`.
@@ -498,6 +513,85 @@ The debug adapter uses this project model when explicit paths are omitted.
 - Requests wait for project import and can be canceled with `$/cancelRequest`.
 - Gradle dependency jars come from the compile class path. Dependencies declared only as
   `runtimeOnly` are omitted.
+
+### `java-analyzer/springBootMainClasses`
+
+List the runnable main classes of the workspace's Spring Boot modules, for
+IntelliJ-style run configurations. Takes no parameters.
+
+```jsonc
+// Result
+{
+  "mainClasses": [
+    {
+      "mainClass": "com.example.DemoApplication",
+      "module": "app",
+      "file": "file:///.../app/src/main/java/com/example/DemoApplication.java",
+      "range": { "start": { "line": 5, "character": 13 }, "end": { "line": 5, "character": 28 } },
+      "mainMethod": { "start": { "line": 7, "character": 24 }, "end": { "line": 7, "character": 28 } },
+      "line": 5,
+      "springBootApplication": true
+    }
+  ]
+}
+```
+
+- A Spring Boot module is one whose resolved dependencies (the transitive closure
+  the build tool produced, so a starter counts) contain
+  `org.springframework.boot:spring-boot` in a non-test scope.
+- Only main source roots are scanned; test-source mains are excluded (tests are run
+  by the build tool). Only top-level classes that declare
+  `public static void main(String[])` themselves are reported: `String...` and
+  qualified `java.lang.String` parameter types count, inherited or generic main
+  methods and static mains in interfaces do not.
+- Entries with `@SpringBootApplication` (simple-name match) come first; the rest
+  follow in binary-name order. The flag is for sorting and labels only.
+- `mainClass` is the binary name, ready for `java` / `javac` command lines;
+  `file` / `range` / `line` locate the class declaration,
+  `mainMethod` locates the `main` method name — gutter icons belong there,
+  IntelliJ-style.
+- Requests wait for project import and can be canceled with `$/cancelRequest`.
+
+### `java-analyzer/junitTests`
+
+List the JUnit test classes of the workspace's test source roots, with their
+test methods, for neotest adapters and gutter icons. Takes no parameters.
+
+```jsonc
+// Result
+{
+  "tests": [
+    {
+      "class": "com.example.DemoTests",
+      "module": "app",
+      "file": "file:///.../app/src/test/java/com/example/DemoTests.java",
+      "range": { "start": { "line": 5, "character": 13 }, "end": { "line": 5, "character": 22 } },
+      "line": 5,
+      "methods": [
+        {
+          "name": "checks",
+          "range": { "start": { "line": 7, "character": 11 }, "end": { "line": 7, "character": 18 } },
+          "line": 7
+        }
+      ]
+    }
+  ]
+}
+```
+
+- Only test source roots are scanned; main-source test classes are excluded.
+- A test method carries a simple-name `Test`, `ParameterizedTest`,
+  `RepeatedTest`, `TestFactory` or `TestTemplate` annotation — JUnit 5 or the
+  JUnit 4 `org.junit.Test` alike (whether a discovered test can *run* is the
+  JUnit Platform's decision at execution time; JUnit 4 needs the vintage
+  engine on the class path).
+- A class qualifies when it has at least one test method; `@Nested` inner
+  classes are reported separately with `$` binary names
+  (`demo.Outer$Inner`), ready for the launcher's `--select-class`.
+- `class` is the binary name; `file` / `range` / `line` locate the class
+  declaration, each method's `range` / `line` its name — gutter icons belong
+  there, IntelliJ-style.
+- Requests wait for project import and can be canceled with `$/cancelRequest`.
 
 ### `java-analyzer/springBeanMarkers`
 

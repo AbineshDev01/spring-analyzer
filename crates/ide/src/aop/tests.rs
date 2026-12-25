@@ -195,16 +195,9 @@ fn not_parentheses_and_whitespace() {
 }
 
 const UNSUPPORTED: &[&str] = &[
-    "args",
-    "this",
-    "target",
-    "bean",
     "cflow",
     "cflowbelow",
     "if",
-    "@args",
-    "@target",
-    "@this",
     "call",
     "get",
     "set",
@@ -222,8 +215,13 @@ fn unsupported_designators_are_errors() {
     for name in UNSUPPORTED {
         let text = format!("{name}(com.example.Foo)");
         match parse_error(&text) {
-            PointcutError::UnsupportedDesignator(found) => {
+            PointcutError::UnsupportedDesignator {
+                name: found,
+                offset,
+            } => {
                 assert_eq!(&found, name, "{text}");
+                // offset 指向名字的开头（`@` 开头的指向 `@`）
+                assert_eq!(offset, 0, "{text}");
             }
             error => panic!("{text}: expected UnsupportedDesignator, got {error:?}"),
         }
@@ -233,7 +231,9 @@ fn unsupported_designators_are_errors() {
 #[test]
 fn unknown_designator_with_arguments_is_an_error() {
     match parse_error("frobnicate(com.example.Foo)") {
-        PointcutError::UnsupportedDesignator(found) => assert_eq!(found, "frobnicate"),
+        PointcutError::UnsupportedDesignator { name: found, .. } => {
+            assert_eq!(found, "frobnicate")
+        }
         error => panic!("expected UnsupportedDesignator, got {error:?}"),
     }
 }
@@ -241,15 +241,90 @@ fn unknown_designator_with_arguments_is_an_error() {
 #[test]
 fn unsupported_designator_anywhere_rejects_the_whole_expression() {
     for text in [
-        "execution(* *(..)) || bean(orderService)",
-        "execution(* *(..)) && !args(com.example.Foo)",
+        "execution(* *(..)) || cflow(execution(* *(..)))",
+        "execution(* *(..)) && !handler(java.lang.Exception)",
         "!(within(com.example.Foo) && cflow(execution(* *(..))))",
     ] {
         match parse_error(text) {
-            PointcutError::UnsupportedDesignator(_) => {}
+            PointcutError::UnsupportedDesignator { .. } => {}
             error => panic!("{text}: expected UnsupportedDesignator, got {error:?}"),
         }
     }
+}
+
+/// Spring AOP 支持（`AspectJExpressionPointcut.SUPPORTED_PRIMITIVES`）但语义依赖运行时
+/// 状态的 designator：解析必须接受，`has_dynamic_parts` 必须为真。
+#[test]
+fn dynamic_designators_parse_but_flag_the_expression() {
+    for text in [
+        "args(java.lang.String, ..)",
+        "this(com.example.Foo)",
+        "target(com.example.Foo+)",
+        "@args(com.example.Auditable, ..)",
+        "@this(com.example.Auditable)",
+        "@target(com.example.Auditable)",
+        "bean(*Service)",
+        "bean(orderService)",
+        "execution(* *(..)) && args(java.lang.String)",
+        "!(within(com.example.Foo) || this(com.example.Bar))",
+    ] {
+        let pointcut = parse(text).unwrap_or_else(|error| panic!("{text}: {error:?}"));
+        assert!(
+            pointcut.has_dynamic_parts(),
+            "{text}: expected dynamic parts"
+        );
+    }
+    // 静态可匹配的表达式不能被误标
+    for text in [
+        "execution(* com.example.*.*(..))",
+        "within(com.example.Foo)",
+        "@annotation(com.example.Auditable)",
+        "@within(com.example.Auditable)",
+        "execution(* *(..)) && within(com.example..*)",
+        "dataAccessOperation()",
+    ] {
+        let pointcut = parse(text).unwrap_or_else(|error| panic!("{text}: {error:?}"));
+        assert!(
+            !pointcut.has_dynamic_parts(),
+            "{text}: should be statically matchable"
+        );
+    }
+}
+
+/// AspectJ 允许 `and` / `or` / `not` 代替 `&&` / `||` / `!`。
+#[test]
+fn word_operators_are_aliases() {
+    let pointcut = parse("execution(* *(..)) and not within(com.example.Foo) or bean(x)")
+        .unwrap_or_else(|error| panic!("{error:?}"));
+    assert!(pointcut.has_dynamic_parts());
+    let pointcut = parse("execution(* a()) and (execution(* b()) or execution(* c()))")
+        .unwrap_or_else(|error| panic!("{error:?}"));
+    assert!(matches!(pointcut, Pointcut::And(..)));
+    // 不是完整的词不能当操作符
+    assert!(parse("execution(* *(..)) android execution(* *(..))").is_err());
+}
+
+/// 具名引用可以带实参（AspectJ 的 pointcut formal binding）；展开时按绑定处理报错。
+#[test]
+fn references_can_bind_arguments() {
+    let pointcut = parse("move(fe)").unwrap_or_else(|error| panic!("{error:?}"));
+    let Pointcut::Reference(reference) = pointcut else {
+        panic!("expected a reference");
+    };
+    assert_eq!(reference.name(), "move");
+    assert!(reference.binds_arguments());
+    let mut pointcuts = Pointcuts::new("com.example.Aspect");
+    pointcuts.insert(
+        "com.example.Aspect",
+        "move",
+        parse("execution(* *(..)) && args(fe, ..)").unwrap(),
+    );
+    match pointcuts.resolve(&parse("move(fe)").unwrap()) {
+        Err(PointcutError::BoundReference(_)) => {}
+        error => panic!("expected BoundReference, got {error:?}"),
+    }
+    // 没有实参的引用照常展开
+    assert!(pointcuts.resolve(&parse("move()").unwrap()).is_ok());
 }
 
 #[test]

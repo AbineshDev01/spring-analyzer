@@ -36,6 +36,22 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "940b3a0ca603d1eade50a4846a2afffd5ef57a9feac2c0e2ec2e14f9ead76000"
 
 [[package]]
+name = "antlr4rust"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "003352ee03bab0eea34057cc541fa4362734220ca381343c7e9c35050c1fc942"
+dependencies = [
+ "bit-set",
+ "byteorder",
+ "lazy_static",
+ "murmur3",
+ "once_cell",
+ "parking_lot",
+ "typed-arena",
+ "uuid",
+]
+
+[[package]]
 name = "anyhow"
 version = "1.0.104"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -58,7 +74,7 @@ checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 
 [[package]]
 name = "base-db"
-version = "0.3.31"
+version = "0.4.0"
 dependencies = [
  "classfile",
  "rustc-hash 2.1.3",
@@ -66,6 +82,25 @@ dependencies = [
  "smol_str",
  "syntax",
  "vfs",
+]
+
+[[package]]
+name = "bit-set"
+version = "0.11.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "56d87354e4229f54a44f7bf2435906a4656dba36026ab6eaca629a2c436a691c"
+dependencies = [
+ "bit-vec",
+]
+
+[[package]]
+name = "bit-vec"
+version = "0.10.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "72503af1e72be411d74ca45cd6b309878fcb35354e252fc2a3a8bda3a97082a0"
+dependencies = [
+ "borsh",
+ "serde",
 ]
 
 [[package]]
@@ -86,8 +121,22 @@ version = "1.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "553c5d846a6ba5150c65e3b1b8ec073bcf1abc20f9b7220de384a4443ea4e20a"
 dependencies = [
+ "borsh-derive",
  "bytes",
  "cfg_aliases",
+]
+
+[[package]]
+name = "borsh-derive"
+version = "1.8.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "12cdfe656708a01f89b451a7d36466e6fe6c414de0aa18fc54f864f6f9ca9f56"
+dependencies = [
+ "once_cell",
+ "proc-macro-crate",
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
 ]
 
 [[package]]
@@ -124,6 +173,12 @@ dependencies = [
  "quote",
  "syn 3.0.10",
 ]
+
+[[package]]
+name = "byteorder"
+version = "1.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "34fb07aac3b9f547c7af8dc897dfe73c10847b6c71130c364bdd7891d979c816"
 
 [[package]]
 name = "bytes"
@@ -213,7 +268,7 @@ checksum = "1c133bc6a41be0d194c306b5506d15e6feeea7b1d6604bd3f8310dfb2ca96486"
 
 [[package]]
 name = "classfile"
-version = "0.3.31"
+version = "0.4.0"
 dependencies = [
  "dirs",
  "hashlink",
@@ -333,7 +388,7 @@ checksum = "460fbee9c2c2f33933d720630a6a0bac33ba7053db5344fac858d4b8952d77d5"
 
 [[package]]
 name = "dap"
-version = "0.3.31"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "base-db",
@@ -348,7 +403,7 @@ dependencies = [
 
 [[package]]
 name = "decompiler"
-version = "0.3.31"
+version = "0.4.0"
 dependencies = [
  "classfile",
  "rayon",
@@ -428,7 +483,7 @@ checksum = "00d174d5400e5e8fd687ad1049e2f578285fa914201b1af7e8b112a4546bd826"
 
 [[package]]
 name = "evals"
-version = "0.3.31"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "base-db",
@@ -584,7 +639,7 @@ checksum = "e17592d60ebacc7d5e169f4663c5f84f9161cc90328abcfe8456f41e4dfcb284"
 
 [[package]]
 name = "hir"
-version = "0.3.31"
+version = "0.4.0"
 dependencies = [
  "base-db",
  "hir-def",
@@ -597,7 +652,7 @@ dependencies = [
 
 [[package]]
 name = "hir-def"
-version = "0.3.31"
+version = "0.4.0"
 dependencies = [
  "base-db",
  "classfile",
@@ -610,7 +665,7 @@ dependencies = [
 
 [[package]]
 name = "hir-ty"
-version = "0.3.31"
+version = "0.4.0"
 dependencies = [
  "base-db",
  "hir-def",
@@ -619,6 +674,13 @@ dependencies = [
  "smol_str",
  "syntax",
  "tracing",
+]
+
+[[package]]
+name = "hql-syntax"
+version = "0.4.0"
+dependencies = [
+ "antlr4rust",
 ]
 
 [[package]]
@@ -706,12 +768,13 @@ dependencies = [
 
 [[package]]
 name = "ide"
-version = "0.3.31"
+version = "0.4.0"
 dependencies = [
  "base-db",
  "classfile",
  "decompiler",
  "hir",
+ "hql-syntax",
  "ide-completion",
  "ide-db",
  "ide-diagnostics",
@@ -720,13 +783,14 @@ dependencies = [
  "rustc-hash 2.1.3",
  "salsa",
  "smol_str",
+ "sqlparser",
  "syntax",
  "test-fixture",
 ]
 
 [[package]]
 name = "ide-completion"
-version = "0.3.31"
+version = "0.4.0"
 dependencies = [
  "base-db",
  "classfile",
@@ -742,7 +806,7 @@ dependencies = [
 
 [[package]]
 name = "ide-db"
-version = "0.3.31"
+version = "0.4.0"
 dependencies = [
  "base-db",
  "classfile",
@@ -761,7 +825,7 @@ dependencies = [
 
 [[package]]
 name = "ide-diagnostics"
-version = "0.3.31"
+version = "0.4.0"
 dependencies = [
  "base-db",
  "hir",
@@ -860,7 +924,7 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
 name = "java-analyzer"
-version = "0.3.31"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "base-db",
@@ -1087,6 +1151,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "murmur3"
+version = "0.4.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a198f9589efc03f544388dfc4a19fe8af4323662b62f598b8dcfdac62c14771c"
+dependencies = [
+ "byteorder",
+]
+
+[[package]]
 name = "notify"
 version = "6.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1167,7 +1240,7 @@ dependencies = [
 
 [[package]]
 name = "parser"
-version = "0.3.31"
+version = "0.4.0"
 
 [[package]]
 name = "percent-encoding"
@@ -1197,6 +1270,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "proc-macro-crate"
+version = "3.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e67ba7e9b2b56446f1d419b1d807906278ffa1a658a8a5d8a39dcb1f5a78614f"
+dependencies = [
+ "toml_edit 0.25.22+spec-1.1.0",
+]
+
+[[package]]
 name = "proc-macro2"
 version = "1.0.107"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1207,7 +1289,7 @@ dependencies = [
 
 [[package]]
 name = "project-model"
-version = "0.3.31"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "base-db",
@@ -1579,6 +1661,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "sqlparser"
+version = "0.61.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dbf5ea8d4d7c808e1af1cbabebca9a2abe603bcefc22294c5b95018d53200cb7"
+dependencies = [
+ "log",
+]
+
+[[package]]
 name = "stable_deref_trait"
 version = "1.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1630,7 +1721,7 @@ dependencies = [
 
 [[package]]
 name = "syntax"
-version = "0.3.31"
+version = "0.4.0"
 dependencies = [
  "criterion",
  "parser",
@@ -1640,7 +1731,7 @@ dependencies = [
 
 [[package]]
 name = "test-fixture"
-version = "0.3.31"
+version = "0.4.0"
 dependencies = [
  "base-db",
  "ide-db",
@@ -1722,8 +1813,8 @@ checksum = "dc1beb996b9d83529a9e75c17a1686767d148d70663143c7854d8b4a09ced362"
 dependencies = [
  "serde",
  "serde_spanned",
- "toml_datetime",
- "toml_edit",
+ "toml_datetime 0.6.11",
+ "toml_edit 0.22.27",
 ]
 
 [[package]]
@@ -1736,6 +1827,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "toml_datetime"
+version = "1.1.3+spec-1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "173f25c883cd2176a2d8212155638c0a60d484a9d84546d270866f40f56b6e49"
+dependencies = [
+ "serde_core",
+]
+
+[[package]]
 name = "toml_edit"
 version = "0.22.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1744,9 +1844,30 @@ dependencies = [
  "indexmap",
  "serde",
  "serde_spanned",
- "toml_datetime",
+ "toml_datetime 0.6.11",
  "toml_write",
- "winnow",
+ "winnow 0.7.15",
+]
+
+[[package]]
+name = "toml_edit"
+version = "0.25.22+spec-1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6b9e2f174230a9e221833335599d494f42b5888d57ba05bad4ea1eea52708a79"
+dependencies = [
+ "indexmap",
+ "toml_datetime 1.1.3+spec-1.1.0",
+ "toml_parser",
+ "winnow 1.0.5",
+]
+
+[[package]]
+name = "toml_parser"
+version = "1.1.7+spec-1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0bb28d6e049a9766c3bd91a8326e6179f5b132dec87906bb97018ef7a2f3431a"
+dependencies = [
+ "winnow 1.0.5",
 ]
 
 [[package]]
@@ -1802,6 +1923,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "typed-arena"
+version = "2.0.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6af6ae20167a9ece4bcb41af5b80f8a1f1df981f6391189ce00fd257af04126a"
+
+[[package]]
 name = "unicode-ident"
 version = "1.0.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1837,9 +1964,9 @@ checksum = "3a3b425286980a367278453f3b6d28cdcb134b574e5a35824a6ff5eebad50bb6"
 
 [[package]]
 name = "uuid"
-version = "1.29.2"
+version = "1.26.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bed99139f7dac9b5cfe5f17be4d66dc7079a34dee1d74bcc77217119240e267c"
+checksum = "2ef6dac1e96601b4fb3acccccff2139741fcb757cb9a36089bf5be91cfb285ce"
 dependencies = [
  "js-sys",
  "wasm-bindgen",
@@ -1847,7 +1974,7 @@ dependencies = [
 
 [[package]]
 name = "vfs"
-version = "0.3.31"
+version = "0.4.0"
 dependencies = [
  "encoding_rs",
  "rayon",
@@ -2015,6 +2142,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "winnow"
+version = "1.0.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8c3b93199df0ab874cdf0c6a94f0a0dc3423fe41f1cafb62b8bd7b1deb277aef"
+dependencies = [
+ "memchr",
+]
+
+[[package]]
 name = "writeable"
 version = "0.6.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2022,7 +2158,7 @@ checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
 
 [[package]]
 name = "xtask"
-version = "0.3.31"
+version = "0.4.0"
 dependencies = [
  "anyhow",
 ]

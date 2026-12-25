@@ -513,6 +513,8 @@ impl GlobalState {
             "**/application*.properties",
             "**/application*.yml",
             "**/application*.yaml",
+            "**/schema*.sql",
+            "**/db/{migration,changelog}/**/*.sql",
             "**/bootstrap*.properties",
             "**/bootstrap*.yml",
             "**/bootstrap*.yaml",
@@ -588,6 +590,8 @@ impl GlobalState {
         if self.loading
             && (request.method == lsp_ext::ClassFile::METHOD
                 || request.method == lsp_ext::SpringBeanMarkers::METHOD
+                || request.method == lsp_ext::SpringBootMainClasses::METHOD
+                || request.method == lsp_ext::JunitTests::METHOD
                 || request.method == lsp_ext::SpringAopMarkers::METHOD
                 || request.method == lsp_ext::SpringAopAdvised::METHOD
                 || request.method == lsp_ext::SpringEventMarkers::METHOD
@@ -791,6 +795,11 @@ impl GlobalState {
             .on::<req::CodeLensResolve>(Tier::Background, handlers::code_lens_resolve)
             .on::<lsp_ext::ClassFile>(Tier::Normal, handlers::class_file)
             .on::<lsp_ext::SpringBeanMarkers>(Tier::Background, handlers::spring_bean_markers)
+            .on::<lsp_ext::SpringBootMainClasses>(
+                Tier::Background,
+                handlers::spring_boot_main_classes,
+            )
+            .on::<lsp_ext::JunitTests>(Tier::Background, handlers::junit_tests)
             .on::<lsp_ext::SpringAopMarkers>(Tier::Background, handlers::spring_aop_markers)
             .on::<lsp_ext::SpringAopAdvised>(Tier::Background, handlers::spring_aop_advised)
             .on::<lsp_ext::SpringEventMarkers>(Tier::Background, handlers::spring_event_markers)

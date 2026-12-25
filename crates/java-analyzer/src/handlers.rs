@@ -1185,6 +1185,65 @@ pub fn inlay_hint(
     ))
 }
 
+pub fn spring_boot_main_classes(
+    snap: Snapshot,
+    _params: lsp_ext::SpringBootMainClassesParams,
+) -> anyhow::Result<lsp_ext::SpringBootMainClassesResult> {
+    let found = snap.analysis.spring_boot_main_classes()?;
+    let mut main_classes = Vec::with_capacity(found.len());
+    for class in found.iter() {
+        let Some(url) = snap.url(class.file_id) else {
+            continue;
+        };
+        let doc = snap.doc(class.file_id)?;
+        let range = doc.range(class.range);
+        let main_method = doc.range(class.main_method_range);
+        main_classes.push(lsp_ext::SpringBootMainClass {
+            main_class: class.binary_name.clone(),
+            module: class.module.clone(),
+            line: range.start.line,
+            file: url,
+            range,
+            main_method,
+            spring_boot_application: class.spring_boot_application,
+        });
+    }
+    Ok(lsp_ext::SpringBootMainClassesResult { main_classes })
+}
+
+pub fn junit_tests(
+    snap: Snapshot,
+    _params: lsp_ext::JunitTestsParams,
+) -> anyhow::Result<lsp_ext::JunitTestsResult> {
+    let found = snap.analysis.junit_tests()?;
+    let mut tests = Vec::with_capacity(found.len());
+    for class in found.iter() {
+        let Some(url) = snap.url(class.file_id) else {
+            continue;
+        };
+        let doc = snap.doc(class.file_id)?;
+        let range = doc.range(class.range);
+        let mut methods = Vec::with_capacity(class.methods.len());
+        for method in &class.methods {
+            let method_range = doc.range(method.range);
+            methods.push(lsp_ext::JunitTestMethod {
+                name: method.name.clone(),
+                line: method_range.start.line,
+                range: method_range,
+            });
+        }
+        tests.push(lsp_ext::JunitTestClass {
+            class: class.binary_name.clone(),
+            module: class.module.clone(),
+            line: range.start.line,
+            file: url,
+            range,
+            methods,
+        });
+    }
+    Ok(lsp_ext::JunitTestsResult { tests })
+}
+
 pub fn spring_bean_markers(
     snap: Snapshot,
     params: lsp_ext::SpringBeanMarkersParams,

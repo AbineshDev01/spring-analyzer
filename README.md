@@ -1,136 +1,79 @@
 <div align="center">
 
-# java-analyzer
+# spring-analyzer
 
-**A Java language server written in Rust. No JVM inside.**
+**A Java language server for Spring Boot, written in Rust. No JVM inside.**
 
-[![CI](https://github.com/l0ng-ai/java-analyzer/actions/workflows/ci.yml/badge.svg)](https://github.com/l0ng-ai/java-analyzer/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/l0ng-ai/java-analyzer)](https://github.com/l0ng-ai/java-analyzer/releases/latest)
-![Java](https://img.shields.io/badge/Java-8%20→%2025-orange)
-
-<br>
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/project-check-time-dark.svg">
-  <img alt="Time from opening a project to every file checked: spring-petclinic 0.42 s, eladmin 0.68 s, RuoYi-Vue 0.53 s, pig 1.07 s, mall 1.23 s, mockito 1.44 s, resilience4j 1.73 s" src="docs/assets/project-check-time-light.svg" width="720">
-</picture>
-
-<sub>Open-source Maven and Gradle projects, release build on an 8-core Linux machine.
-<a href="docs/measurements.md">How this was measured</a></sub>
+[![CI](https://github.com/AbineshDev01/spring-analyzer/actions/workflows/ci.yml/badge.svg)](https://github.com/AbineshDev01/spring-analyzer/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/AbineshDev01/spring-analyzer)](https://github.com/AbineshDev01/spring-analyzer/releases/latest)
 
 </div>
 
-<br>
+> [!IMPORTANT]
+> **This is a fork of [java-analyzer](https://github.com/l0ng-ai/java-analyzer) by l0ng-ai**, reworked
+> for Spring Boot. The Java front end, the project import, the debugger and most of the code here are
+> their work; please star and support the original.
+>
+> **Everything this fork adds is fully vibe coded**: written by AI agents from prompts. It has
+> automated tests, but no human has reviewed it line by line. Use it with that in mind.
 
-java-analyzer reimplements the front half of a Java compiler (parser, name resolution, type
-inference and flow analysis) as an incremental Rust program, and builds an IDE on top of it.
-Language analysis reads JDK and dependency files as data. Project import can invoke Maven or
-Gradle to resolve dependencies.
+## What the fork adds
 
-## Highlights
+- **SpEL** in `@Value`, `@PreAuthorize`, `@Cacheable`, `@EventListener`, `@Scheduled` and more, including
+  your own composed annotations: highlighting, completion, diagnostics, hover and navigation.
+- **AOP pointcuts** in `@Around`, `@Before`, `@Pointcut` and friends, with the same editor features.
+- **JPQL and SQL** in `@Query` and `@NamedQuery`: highlighting, completion and checks against your entities.
+- **Web bindings and cron**: path variables and `@Scheduled` expressions are checked.
+- **Requests for running apps and tests**: Spring Boot main classes, JUnit tests, and the build order of
+  Maven modules, so an editor can offer IntelliJ-style run configurations.
 
-- **Incremental analysis.** The recorded JDK benchmark measured completion at 1.2 ms p95.
-  A method-body edit can reuse analysis for unchanged bodies.
-- **Conservative diagnostics.** The recorded JDK run reported zero errors across 5.15 million
-  lines. The differential baseline detects 97% of the supported errors reported by javac.
-  See [Measurements](docs/measurements.md).
-- **Java 8 through 25,** including records, sealed types, pattern matching, module declarations,
-  compact source files and current preview features, with the language level set per module.
-- **Maven and Gradle** projects import directly from `pom.xml` and the Gradle model, with test roots,
-  library scopes and multi-module reactors.
-- **Frameworks understood.** Lombok, Spring beans and configuration keys, Spring MVC / JAX-RS
-  endpoints and the OpenFeign clients that call them.
-- **Libraries without sources** open as stubs with method bodies decompiled from bytecode.
-- **A debugger in the same binary.** `java-analyzer dap` speaks JDWP directly: breakpoints,
-  expression evaluation, hot swap.
+All of it works offline, and only reports what it can prove wrong. The details are in
+[docs/spel-framework-coverage.md](docs/spel-framework-coverage.md).
 
-The full list is in [docs/features.md](docs/features.md).
+Everything java-analyzer does is still here: Java 8 through 25, Maven and Gradle import, Lombok,
+Spring beans and endpoints, decompiled libraries, and a built-in debugger (`dap`). This fork is based on
+java-analyzer 0.3.31.
 
-## Install
+## Quick start: Neovim
+
+[**spring-boot-neovim**](https://github.com/AbineshDev01/spring-boot-neovim) is a complete Neovim setup
+for this server, with run configurations, a test console and debugging. It downloads the server by itself.
+
+## Install the server alone
 
 A JDK must be installed; the server finds it on its own, or set `jdkHome`.
 
-**macOS and Linux:** install with [Homebrew](https://brew.sh) and update with `brew upgrade`:
-
-```sh
-brew install l0ng-ai/tap/java-analyzer
-```
-
-or download the binary into `~/.local/bin`:
+**Linux and macOS**
 
 ```sh
 os=$(uname -s | sed 's/Darwin/macos/;s/Linux/linux/'); arch=$(uname -m | sed 's/arm64/aarch64/')
 mkdir -p ~/.local/bin
-curl -fL "https://github.com/l0ng-ai/java-analyzer/releases/latest/download/java-analyzer-$os-$arch.gz" \
-  | gunzip > ~/.local/bin/java-analyzer && chmod +x ~/.local/bin/java-analyzer
+curl -fL "https://github.com/AbineshDev01/spring-analyzer/releases/latest/download/spring-analyzer-$os-$arch.gz" \
+  | gunzip > ~/.local/bin/spring-analyzer && chmod +x ~/.local/bin/spring-analyzer
 ```
 
-**Windows:** download `java-analyzer-windows-x86_64.zip` (or `aarch64`) from the
-[latest release](https://github.com/l0ng-ai/java-analyzer/releases/latest) and put
-`java-analyzer.exe` on your `PATH`.
+**Windows:** download `spring-analyzer-windows-x86_64.zip` (or `aarch64`) from the
+[latest release](https://github.com/AbineshDev01/spring-analyzer/releases/latest) and put
+`spring-analyzer.exe` on your `PATH`.
 
 **From source** (current stable Rust)
 
 ```sh
-cargo install --locked --git https://github.com/l0ng-ai/java-analyzer java-analyzer
+git clone https://github.com/AbineshDev01/spring-analyzer && cd spring-analyzer
+cargo build --release --locked --package java-analyzer
+cp target/release/java-analyzer ~/.local/bin/spring-analyzer
 ```
 
-## Editor setup
+The crate, the `java-analyzer/*` LSP requests and `java-analyzer.toml` keep their original names, so the
+upstream documentation applies unchanged. The release binary is called `spring-analyzer` so that both can
+be installed side by side.
 
-**VS Code.** Build and install the extension in [`editors/code`](editors/code):
+## Other editors
 
-```sh
-cd editors/code && npm ci && npm run package
-code --install-extension java-analyzer-*.vsix
-```
-
-Disable other Java language extensions in the workspace.
-
-**Neovim 0.11+**
-
-```lua
--- ~/.config/nvim/lsp/java_analyzer.lua
-return {
-  cmd = { "java-analyzer" },
-  filetypes = { "java" },
-  root_markers = {
-    "java-analyzer.toml",
-    "settings.gradle", "settings.gradle.kts",
-    "pom.xml", "build.gradle", "build.gradle.kts",
-    ".git",
-  },
-}
-```
-
-```lua
--- init.lua
-vim.lsp.enable("java_analyzer")
-```
-
-**Helix**
-
-```toml
-# ~/.config/helix/languages.toml
-[language-server.java-analyzer]
-command = "java-analyzer"
-
-[[language]]
-name = "java"
-language-servers = ["java-analyzer"]
-```
-
-**Claude Code.** With `java-analyzer` on your `PATH`, install the plugin from this repository:
-
-```sh
-claude plugin marketplace add l0ng-ai/java-analyzer
-claude plugin install java-analyzer@java-analyzer
-```
-
-Claude then gets the server's diagnostics after every edit to a `.java` file, so it sees
-compile errors without running a build, and its `LSP` tool can look up definitions
-and references.
-
-Zed, debugger setup and the remaining options are in [docs/editors.md](docs/editors.md).
+Any LSP client works: start `spring-analyzer` for `java` files, with the project's top `pom.xml` or
+`settings.gradle` as the root. [docs/editors.md](docs/editors.md) covers VS Code, Helix, Zed and
+Claude Code for upstream; replace the `java-analyzer` command with `spring-analyzer`. The run windows and
+test console are Neovim only.
 
 ## Configuration
 
@@ -142,7 +85,9 @@ the build files cannot describe can be configured with a `java-analyzer.toml`. S
 
 | | |
 |---|---|
-| [Features](docs/features.md) | Everything the server does, by area |
+| [SpEL and Spring expressions](docs/spel-framework-coverage.md) | What this fork adds to the analysis, annotation by annotation |
+| [Run configurations and tests](docs/run-configurations.md) | How the Neovim client runs, debugs and tests Spring Boot apps |
+| [Features](docs/features.md) | Everything the upstream server does, by area |
 | [Editors](docs/editors.md) | VS Code, Neovim, Helix, Zed, Claude Code and the debugger |
 | [Configuration](docs/configuration.md) | Server options, `java-analyzer.toml`, language levels, code style |
 | [Measurements](docs/measurements.md) | Speed and accuracy on the JDK and real projects |
@@ -151,10 +96,11 @@ the build files cannot describe can be configured with a `java-analyzer.toml`. S
 
 ## Contributing
 
-Bug reports with a snippet that reproduces them are the most useful thing you can send. Any
-error-level diagnostic on code that compiles is a bug. For building and testing, see
-[CONTRIBUTING.md](CONTRIBUTING.md).
+A bug in general Java support most likely exists upstream too: please check with
+[java-analyzer](https://github.com/l0ng-ai/java-analyzer) first. Spring-specific problems belong here;
+a snippet that reproduces them helps most. For building and testing, see [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## License
 
-[MIT](LICENSE)
+[MIT](LICENSE), like java-analyzer. The HQL grammar in `crates/hql-syntax` comes from Hibernate ORM
+(Apache-2.0); its licenses are in [`crates/hql-syntax/licenses`](crates/hql-syntax/licenses).

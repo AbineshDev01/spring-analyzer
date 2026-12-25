@@ -1092,3 +1092,86 @@ impl lsp_types::notification::Notification for SpringConfigAssociationsChanged {
     type Params = serde_json::Value;
     const METHOD: &'static str = "java-analyzer/springConfigAssociationsChanged";
 }
+
+/// `java-analyzer/springBootMainClasses`：工程里依赖 Spring Boot 的模块的全部主类
+/// （主源码根里声明了 `public static void main(String[])` 的顶层类），供客户端做
+/// IntelliJ 风格的运行配置。导入完成前发出时，服务器等导入完再回复。
+pub enum SpringBootMainClasses {}
+
+impl lsp_types::request::Request for SpringBootMainClasses {
+    type Params = SpringBootMainClassesParams;
+    type Result = SpringBootMainClassesResult;
+    const METHOD: &'static str = "java-analyzer/springBootMainClasses";
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct SpringBootMainClassesParams {}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpringBootMainClassesResult {
+    pub main_classes: Vec<SpringBootMainClass>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpringBootMainClass {
+    /// 二进制名，`java` / `javac` 命令行直接用
+    pub main_class: String,
+    /// 所在模块（Maven 的 artifactId）
+    pub module: String,
+    pub file: lsp_types::Url,
+    /// 类名标识符的范围
+    pub range: lsp_types::Range,
+    /// `main` 方法名标识符的范围（行侧图标，IntelliJ 风格）
+    pub main_method: lsp_types::Range,
+    /// 类名所在行（从 0 开始）
+    pub line: u32,
+    /// 类上有 `@SpringBootApplication`
+    pub spring_boot_application: bool,
+}
+
+/// `java-analyzer/junitTests`：测试源码根里的全部 JUnit 测试类和测试方法的位置，
+/// 供 neotest 适配器和行侧图标用。导入完成前发出时，服务器等导入完再回复。
+pub enum JunitTests {}
+
+impl lsp_types::request::Request for JunitTests {
+    type Params = JunitTestsParams;
+    type Result = JunitTestsResult;
+    const METHOD: &'static str = "java-analyzer/junitTests";
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct JunitTestsParams {}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JunitTestsResult {
+    pub tests: Vec<JunitTestClass>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JunitTestClass {
+    /// 二进制名（嵌套类用 `$`），`--select-class` 直接用
+    pub class: String,
+    /// 所在模块（Maven 的 artifactId）
+    pub module: String,
+    pub file: lsp_types::Url,
+    /// 类名标识符的范围
+    pub range: lsp_types::Range,
+    /// 类名所在行（从 0 开始）
+    pub line: u32,
+    pub methods: Vec<JunitTestMethod>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JunitTestMethod {
+    /// 方法名，`--select-method` 直接用
+    pub name: String,
+    /// 方法名标识符的范围（行侧图标、neotest 位置）
+    pub range: lsp_types::Range,
+    /// 方法名所在行（从 0 开始）
+    pub line: u32,
+}

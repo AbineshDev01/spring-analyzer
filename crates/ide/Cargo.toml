@@ -9,6 +9,7 @@ base-db.workspace = true
 classfile.workspace = true
 decompiler.workspace = true
 hir.workspace = true
+hql-syntax = { path = "../hql-syntax" }
 ide-completion.workspace = true
 ide-db.workspace = true
 ide-diagnostics.workspace = true
@@ -17,6 +18,7 @@ rayon.workspace = true
 rustc-hash.workspace = true
 salsa.workspace = true
 smol_str.workspace = true
+sqlparser = { version = "=0.61.0", default-features = false, features = ["std"] }
 syntax.workspace = true
 
 [dev-dependencies]

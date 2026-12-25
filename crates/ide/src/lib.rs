@@ -10,6 +10,7 @@ mod aop;
 mod aop_markers;
 mod assists;
 mod beans;
+mod boot_mains;
 mod change_signature;
 #[cfg(test)]
 mod change_signature_tests;
@@ -32,6 +33,8 @@ mod inlay_hints;
 mod introduce_parameter_object_tests;
 #[cfg(test)]
 mod invert_boolean_tests;
+mod java_query;
+mod junit_tests;
 mod library;
 mod module_names;
 mod move_class;
@@ -39,14 +42,18 @@ mod move_refactoring;
 #[cfg(test)]
 mod move_refactoring_tests;
 mod navigation;
+mod pointcut;
 mod references;
 mod rename;
+mod scheduled;
 mod signature_help;
 mod signature_tracker;
 mod spring_config;
+mod spring_spel;
 mod structure;
 #[cfg(test)]
 mod tests;
+mod web_binding;
 
 use std::{
     panic::AssertUnwindSafe,
@@ -90,6 +97,7 @@ pub use crate::{
         InvertBooleanKind, RefactorProblem, RefactorSeverity,
     },
     beans::{BeanMarker, BeanMarkerDirection, BeanMarkerTarget},
+    boot_mains::BootMainClass,
     change_signature::{
         ChangeSignatureInfo, ChangeSignatureParameter, ChangeSignatureParameterEdit,
         ChangeSignatureRequest, IntroduceParameterObjectKind, IntroduceParameterObjectRequest,
@@ -107,6 +115,7 @@ pub use crate::{
     highlight::{HlMods, HlRange, HlTag},
     hover::HoverResult,
     inlay_hints::{InlayHint, InlayKind},
+    junit_tests::{JunitTestClass, JunitTestMethod},
     library::{locate_in_library_source, LibraryMember, LibraryMemberKind, LibrarySource},
     module_names::locate_module_declaration,
     move_refactoring::{MoveChoice, MoveDestination, MoveInfo, MoveKind},
@@ -540,6 +549,18 @@ impl Analysis {
         })
     }
 
+    /// Spring Boot 模块（类路径上有 `org.springframework.boot:spring-boot`）的主源码根里
+    /// 的全部主类，`@SpringBootApplication` 的排前面。客户端做运行配置时用。
+    pub fn spring_boot_main_classes(&self) -> Cancellable<Arc<Vec<BootMainClass>>> {
+        self.with_db(|db| boot_mains::boot_main_classes(db))
+    }
+
+    /// 测试源码根里的全部 JUnit 测试类（类 + 测试方法的位置）。neotest 适配器和
+    /// 行侧图标用。
+    pub fn junit_tests(&self) -> Cancellable<Arc<Vec<JunitTestClass>>> {
+        self.with_db(|db| junit_tests::junit_tests(db))
+    }
+
     /// 预热：解析所有工作区文件并建立符号索引。返回（文件数，符号数）。
     pub fn prime_caches(&self) -> Cancellable<(usize, usize)> {
         self.with_db(|db| {
@@ -615,7 +636,17 @@ impl Analysis {
         config: &DiagnosticsConfig,
     ) -> Cancellable<Vec<Diagnostic>> {
         self.with_db(|db| match Self::file(db, file_id) {
-            Some(file) => ide_diagnostics::whole_file_diagnostics(db, file, config),
+            Some(file) => {
+                let mut diagnostics = ide_diagnostics::whole_file_diagnostics(db, file, config);
+                if config.semantic {
+                    diagnostics.extend(spring_spel::diagnostics(db, file));
+                    diagnostics.extend(java_query::diagnostics(db, file));
+                    diagnostics.extend(pointcut::diagnostics(db, file));
+                    diagnostics.extend(web_binding::diagnostics(db, file));
+                    diagnostics.extend(scheduled::diagnostics(db, file));
+                }
+                diagnostics
+            }
             None => Vec::new(),
         })
     }
@@ -626,7 +657,17 @@ impl Analysis {
         config: &DiagnosticsConfig,
     ) -> Cancellable<Vec<Diagnostic>> {
         self.with_db(|db| match Self::file(db, file_id) {
-            Some(file) => ide_diagnostics::diagnostics(db, file, config),
+            Some(file) => {
+                let mut diagnostics = ide_diagnostics::diagnostics(db, file, config);
+                if config.semantic {
+                    diagnostics.extend(spring_spel::diagnostics(db, file));
+                    diagnostics.extend(java_query::diagnostics(db, file));
+                    diagnostics.extend(pointcut::diagnostics(db, file));
+                    diagnostics.extend(web_binding::diagnostics(db, file));
+                    diagnostics.extend(scheduled::diagnostics(db, file));
+                }
+                diagnostics
+            }
             None => Self::config_file(db, file_id)
                 .filter(|_| config.semantic)
                 .map(|r| ide_diagnostics::config_file_diagnostics(db, &r))
@@ -640,7 +681,10 @@ impl Analysis {
         config: &CompletionConfig,
     ) -> Cancellable<CompletionList> {
         self.with_db(|db| match Self::file(db, position.file_id) {
-            Some(file) => ide_completion::completions(db, file, position.offset, config),
+            Some(file) => spring_spel::complete(db, file, position.offset, config)
+                .or_else(|| java_query::complete(db, file, position.offset, config))
+                .or_else(|| pointcut::complete(db, file, position.offset, config))
+                .unwrap_or_else(|| ide_completion::completions(db, file, position.offset, config)),
             None => Self::config_file(db, position.file_id)
                 .map(|r| ide_completion::config_file_completions(db, &r, position.offset, config))
                 .unwrap_or_default(),
@@ -661,7 +705,13 @@ impl Analysis {
     pub fn hover(&self, position: FilePosition) -> Cancellable<Option<RangeInfo<HoverResult>>> {
         self.with_db(|db| match Self::config_file(db, position.file_id) {
             Some(r) => config_file::hover(db, &r, position.offset),
-            None => hover::hover(db, position),
+            None => Self::file(db, position.file_id)
+                .and_then(|file| spring_spel::hover(db, file, position.offset))
+                .or_else(|| {
+                    Self::file(db, position.file_id)
+                        .and_then(|file| pointcut::hover(db, file, position.offset))
+                })
+                .or_else(|| hover::hover(db, position)),
         })
     }
 
@@ -671,7 +721,13 @@ impl Analysis {
     ) -> Cancellable<Option<RangeInfo<Vec<NavigationTarget>>>> {
         self.with_db(|db| match Self::config_file(db, position.file_id) {
             Some(r) => config_file::goto_definition(db, &r, position.offset),
-            None => navigation::goto_definition(db, position),
+            None => Self::file(db, position.file_id)
+                .and_then(|file| spring_spel::goto_definition(db, file, position.offset))
+                .or_else(|| {
+                    Self::file(db, position.file_id)
+                        .and_then(|file| pointcut::goto_definition(db, file, position.offset))
+                })
+                .or_else(|| navigation::goto_definition(db, position)),
         })
     }
 

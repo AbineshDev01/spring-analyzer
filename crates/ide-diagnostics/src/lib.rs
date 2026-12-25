@@ -96,6 +96,11 @@ pub enum Severity {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DiagnosticCode {
     SyntaxError,
+    UnboundQueryParameter,
+    /// Spring MVC / HTTP 接口：URI 模板变量没有 @PathVariable 绑定，或反过来
+    UnboundUriVariable,
+    /// `@Scheduled`：非法 cron 表达式 / 触发属性缺失 / initialDelay 冲突
+    ScheduledMisconfiguration,
     UnresolvedName,
     UnresolvedType,
     UnresolvedField,
@@ -324,6 +329,9 @@ impl DiagnosticCode {
     pub fn as_str(self) -> &'static str {
         match self {
             DiagnosticCode::SyntaxError => "syntax-error",
+            DiagnosticCode::UnboundQueryParameter => "unbound-query-parameter",
+            DiagnosticCode::UnboundUriVariable => "unbound-uri-variable",
+            DiagnosticCode::ScheduledMisconfiguration => "scheduled-misconfiguration",
             DiagnosticCode::UnresolvedName => "unresolved-name",
             DiagnosticCode::UnresolvedType => "unresolved-type",
             DiagnosticCode::UnresolvedField => "unresolved-field",

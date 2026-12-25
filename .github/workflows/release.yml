@@ -1,7 +1,7 @@
 name: Release
 
 # 推送 v* 标签时为 Linux / macOS / Windows 的 x86_64 与 aarch64 构建 java-analyzer 并发布 GitHub Release。
-# 产物名不带版本号（java-analyzer-<os>-<arch>.gz / .zip），可通过 releases/latest/download/<name> 固定地址下载。
+# 产物名不带版本号（spring-analyzer-<os>-<arch>.gz / .zip），可通过 releases/latest/download/<name> 固定地址下载。
 on:
   push:
     tags: ["v*"]
@@ -53,10 +53,11 @@ jobs:
           mkdir dist
           bin="target/${{ matrix.target }}/release/java-analyzer"
           if [[ "${{ matrix.os }}" == "windows" ]]; then
-            asset="java-analyzer-${{ matrix.os }}-${{ matrix.arch }}.zip"
-            pwsh -NoProfile -Command "Compress-Archive -Path '$bin.exe' -DestinationPath 'dist/$asset'"
+            asset="spring-analyzer-${{ matrix.os }}-${{ matrix.arch }}.zip"
+            cp "$bin.exe" spring-analyzer.exe
+            pwsh -NoProfile -Command "Compress-Archive -Path 'spring-analyzer.exe' -DestinationPath 'dist/$asset'"
           else
-            asset="java-analyzer-${{ matrix.os }}-${{ matrix.arch }}.gz"
+            asset="spring-analyzer-${{ matrix.os }}-${{ matrix.arch }}.gz"
             gzip -9 -c "$bin" > "dist/$asset"
           fi
           cd dist
@@ -90,10 +91,3 @@ jobs:
             [[ "$TAG" == *-* ]] && prerelease="--prerelease"
             gh release create "$TAG" dist/* --title "$TAG" --generate-notes --verify-tag $prerelease
           fi
-
-  # 更新 l0ng-ai/homebrew-tap 的 formula；预发布标签与未配置 HOMEBREW_TAP_DEPLOY_KEY 时跳过
-  homebrew:
-    needs: release
-    uses: ./.github/workflows/homebrew.yml
-    with: { tag: "${{ inputs.tag || github.ref_name }}" }
-    secrets: inherit

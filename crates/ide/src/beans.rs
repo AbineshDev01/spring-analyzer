@@ -13,7 +13,10 @@
 //! `@Primary` 和字段 / 形参名收窄；`List<Foo>`、`Set<Foo>`、`Map<String, Foo>`、`Foo[]` 收到全部
 //! 候选。只看工作区里的定义：依赖库里自动配置的 Bean 看不到，所以这里不产生诊断。
 
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{BTreeSet, HashMap},
+    sync::Arc,
+};
 
 use base_db::{workspace, Db, FileId, FileKind, ModuleId, SourceFile, SourceRootKind};
 use hir::{class_data, ClassId, Definition, Semantics, Ty};
@@ -126,7 +129,7 @@ fn has_annotation_text(text: &str, names: &[SmolStr]) -> bool {
 }
 
 /// 类名对应的默认 Bean 名：首字母小写；前两个字母都是大写时不变（`URLParser`）。
-fn decapitalize(name: &str) -> SmolStr {
+pub(crate) fn decapitalize(name: &str) -> SmolStr {
     let mut chars = name.chars();
     match (chars.next(), chars.next()) {
         (Some(a), Some(b)) if a.is_uppercase() && b.is_uppercase() => SmolStr::new(name),
@@ -712,16 +715,44 @@ pub(crate) fn module_visibility(db: &dyn Db) -> Arc<Vec<Vec<ModuleId>>> {
     Arc::new(res)
 }
 
-fn visible(visibility: &[Vec<ModuleId>], point: &InjectionPoint, bean: &Bean) -> bool {
-    if bean.test && !point.test {
+fn visible(visibility: &[Vec<ModuleId>], from: (Option<ModuleId>, bool), bean: &Bean) -> bool {
+    let (module, test) = from;
+    if bean.test && !test {
         return false;
     }
-    match (point.module, bean.module) {
+    match (module, bean.module) {
         (Some(from), Some(to)) => visibility
             .get(from.0 as usize)
             .is_none_or(|seen| seen.contains(&to)),
         _ => true,
     }
+}
+
+pub(crate) fn visible_bean_names(db: &dyn Db, file: SourceFile) -> BTreeSet<SmolStr> {
+    workspace_beans(db)
+        .iter()
+        .filter(bean_visible_from(db, file))
+        .flat_map(|bean| bean.names.iter().cloned())
+        .collect()
+}
+
+pub(crate) fn visible_bean_refs(
+    db: &dyn Db,
+    file: SourceFile,
+    name: &str,
+) -> Vec<(Ty, Definition)> {
+    workspace_beans(db)
+        .iter()
+        .filter(bean_visible_from(db, file))
+        .filter(|bean| bean.names.iter().any(|alias| alias == name))
+        .map(|bean| (bean.ty.clone(), bean.def.clone()))
+        .collect()
+}
+
+fn bean_visible_from(db: &dyn Db, file: SourceFile) -> impl FnMut(&&Bean) -> bool + use<> {
+    let from = location(db, file.file_id(db));
+    let visibility = module_visibility(db);
+    move |bean| visible(&visibility, from, bean)
 }
 
 /// 注入点要找的 Bean 类型，以及是不是收集全部候选（集合、数组、`Map<String, T>`）。
@@ -767,7 +798,10 @@ fn candidates<'a>(db: &dyn Db, point: &InjectionPoint, beans: &'a [Bean]) -> Vec
     let visibility = module_visibility(db);
     let mut found: Vec<&Bean> = beans
         .iter()
-        .filter(|bean| visible(&visibility, point, bean) && hir::is_subtype(db, &bean.ty, &target))
+        .filter(|bean| {
+            visible(&visibility, (point.module, point.test), bean)
+                && hir::is_subtype(db, &bean.ty, &target)
+        })
         .collect();
     if point.by_name {
         let name = point.resource_name.as_ref().unwrap_or(&point.name);

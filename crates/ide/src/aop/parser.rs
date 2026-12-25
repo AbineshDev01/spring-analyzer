@@ -7,12 +7,12 @@ use super::{
     ExecutionPattern, Param, ParamPattern, Pointcut, PointcutError, PointcutRef, TypePattern,
 };
 
-/// 本切片明确拒绝的设计符（以 `@` 开头的在名字里带上 `@`）。
+/// Spring AOP 不支持的 designator（以 `@` 开头的在名字里带上 `@`）。
+///
+/// `AspectJExpressionPointcut.SUPPORTED_PRIMITIVES` 之外 Spring 会在启动时抛
+/// `IllegalArgumentException: unsupported pointcut primitive`：代理模型只有方法执行
+/// 连接点，织入期 / 字段访问 / 控制流原语都不可用。
 const UNSUPPORTED: &[&str] = &[
-    "args",
-    "this",
-    "target",
-    "bean",
     "cflow",
     "cflowbelow",
     "if",
@@ -26,6 +26,9 @@ const UNSUPPORTED: &[&str] = &[
     "adviceexecution",
     "withincode",
 ];
+
+/// `@` 开头的 designator 里 Spring 支持的（`@withincode` 不支持，见 [`UNSUPPORTED`]）。
+const AT_DESIGNATORS: &[&str] = &["annotation", "within", "args", "this", "target"];
 
 /// `execution` 签名里能写的修饰符。
 const MODIFIERS: &[&str] = &[
@@ -43,8 +46,13 @@ const MODIFIERS: &[&str] = &[
 
 /// 解析 pointcut 表达式。
 ///
-/// 支持 `execution`、`within`、`@annotation`、`@within`、具名引用、`&&` / `||` / `!` 和括号；
-/// 出现其它设计符时返回 [`PointcutError::UnsupportedDesignator`]。
+/// Spring AOP 支持的全部 designator：`execution`、`args`、`this`、`target`、`within`、
+/// `@annotation`、`@within`、`@args`、`@this`、`@target`、`bean`、具名引用和
+/// `&&` / `||` / `!`（及 `and` / `or` / `not`）加括号。其它 designator 返回
+/// [`PointcutError::UnsupportedDesignator`]。
+///
+/// `args` / `this` / `target` / `@args` / `@this` / `@target` / `bean` 的匹配语义依赖
+/// 运行时状态，静态标记不展开（见 [`Pointcut::has_dynamic_parts`]）。
 pub fn parse(text: &str) -> Result<Pointcut, PointcutError> {
     let mut parser = Parser { text, pos: 0 };
     parser.skip_ws();
@@ -98,6 +106,29 @@ impl Parser<'_> {
         }
     }
 
+    /// 吃掉一个完整的词（后面不能紧跟标识符字符）：AspectJ 允许用 `and` / `or` / `not`
+    /// 代替 `&&` / `||` / `!`。
+    fn eat_word(&mut self, word: &str) -> bool {
+        if self.rest().starts_with(word)
+            && !self.rest()[word.len()..]
+                .chars()
+                .next()
+                .is_some_and(is_ident_continue)
+        {
+            self.pos += word.len();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn unsupported(&self, offset: usize, name: impl Into<String>) -> PointcutError {
+        PointcutError::UnsupportedDesignator {
+            name: name.into(),
+            offset,
+        }
+    }
+
     fn malformed(&self, message: impl Into<String>) -> PointcutError {
         malformed_at(self.pos, message)
     }
@@ -119,7 +150,7 @@ impl Parser<'_> {
         let mut pointcut = self.parse_and()?;
         loop {
             self.skip_ws();
-            if !self.eat("||") {
+            if !self.eat("||") && !self.eat_word("or") {
                 return Ok(pointcut);
             }
             self.skip_ws();
@@ -132,7 +163,7 @@ impl Parser<'_> {
         let mut pointcut = self.parse_unary()?;
         loop {
             self.skip_ws();
-            if !self.eat("&&") {
+            if !self.eat("&&") && !self.eat_word("and") {
                 return Ok(pointcut);
             }
             self.skip_ws();
@@ -143,7 +174,7 @@ impl Parser<'_> {
 
     fn parse_unary(&mut self) -> Result<Pointcut, PointcutError> {
         self.skip_ws();
-        if self.eat("!") {
+        if self.eat("!") || self.eat_word("not") {
             self.skip_ws();
             return Ok(Pointcut::Not(Box::new(self.parse_unary()?)));
         }
@@ -176,12 +207,16 @@ impl Parser<'_> {
     }
 
     fn parse_at_designator(&mut self) -> Result<Pointcut, PointcutError> {
+        let at = self.pos;
         self.bump(); // '@'
         let Some(name) = self.parse_ident() else {
             return Err(self.malformed("expected a designator name after `@`"));
         };
-        if !matches!(name.as_str(), "annotation" | "within") {
-            return Err(PointcutError::UnsupportedDesignator(format!("@{name}")));
+        if !AT_DESIGNATORS.contains(&name.as_str()) {
+            return Err(PointcutError::UnsupportedDesignator {
+                name: format!("@{name}"),
+                offset: at,
+            });
         }
         self.skip_ws();
         if !self.eat("(") {
@@ -189,15 +224,21 @@ impl Parser<'_> {
         }
         let content_start = self.pos;
         let content = self.scan_paren_content(content_start)?;
-        let pattern = annotation_pattern(&content, content_start, &format!("@{name}"))?;
-        Ok(if name == "annotation" {
-            Pointcut::MethodAnnotation(pattern)
-        } else {
-            Pointcut::TypeAnnotation(pattern)
+        Ok(match name.as_str() {
+            "annotation" => {
+                Pointcut::MethodAnnotation(annotation_pattern(&content, content_start, &name)?)
+            }
+            "within" => {
+                Pointcut::TypeAnnotation(annotation_pattern(&content, content_start, &name)?)
+            }
+            "args" => Pointcut::ArgsAnnotation(parse_params(&content, content_start)?),
+            "this" => Pointcut::ThisAnnotation(annotation_pattern(&content, content_start, &name)?),
+            _ => Pointcut::TargetAnnotation(annotation_pattern(&content, content_start, &name)?),
         })
     }
 
     fn parse_designator_or_reference(&mut self) -> Result<Pointcut, PointcutError> {
+        let start = self.pos;
         let first = self
             .parse_ident()
             .expect("the caller checked the first character");
@@ -227,14 +268,67 @@ impl Parser<'_> {
                     "within",
                 )?))
             }
-            name if UNSUPPORTED.contains(&name) => {
-                Err(PointcutError::UnsupportedDesignator(name.to_string()))
+            "args" => {
+                self.skip_ws();
+                if !self.eat("(") {
+                    return Err(self.malformed("expected `(` after `args`"));
+                }
+                let content_start = self.pos;
+                let content = self.scan_paren_content(content_start)?;
+                Ok(Pointcut::Args(parse_params(&content, content_start)?))
             }
-            _ => self.parse_reference(first),
+            "this" => {
+                self.skip_ws();
+                if !self.eat("(") {
+                    return Err(self.malformed("expected `(` after `this`"));
+                }
+                let content_start = self.pos;
+                let content = self.scan_paren_content(content_start)?;
+                Ok(Pointcut::This(type_pattern_arg(
+                    &content,
+                    content_start,
+                    "this",
+                )?))
+            }
+            "target" => {
+                self.skip_ws();
+                if !self.eat("(") {
+                    return Err(self.malformed("expected `(` after `target`"));
+                }
+                let content_start = self.pos;
+                let content = self.scan_paren_content(content_start)?;
+                Ok(Pointcut::Target(type_pattern_arg(
+                    &content,
+                    content_start,
+                    "target",
+                )?))
+            }
+            "bean" => {
+                self.skip_ws();
+                if !self.eat("(") {
+                    return Err(self.malformed("expected `(` after `bean`"));
+                }
+                let content_start = self.pos;
+                let content = self.scan_paren_content(content_start)?;
+                let text = content.trim();
+                if text.is_empty()
+                    || !text.chars().all(|c| {
+                        c.is_alphanumeric() || c == '_' || c == '$' || c == '*' || c == '?'
+                    })
+                {
+                    return Err(malformed_at(
+                        content_start,
+                        format!("`bean` needs a bean name pattern, found `{text}`"),
+                    ));
+                }
+                Ok(Pointcut::Bean(text.to_string()))
+            }
+            name if UNSUPPORTED.contains(&name) => Err(self.unsupported(start, name)),
+            _ => self.parse_reference(start, first),
         }
     }
 
-    fn parse_reference(&mut self, first: String) -> Result<Pointcut, PointcutError> {
+    fn parse_reference(&mut self, start: usize, first: String) -> Result<Pointcut, PointcutError> {
         let mut segments = vec![first];
         loop {
             self.skip_ws();
@@ -253,19 +347,36 @@ impl Parser<'_> {
         }
         let content_start = self.pos;
         let content = self.scan_paren_content(content_start)?;
-        if !content.trim().is_empty() {
+        let trimmed = content.trim();
+        if trimmed.is_empty() {
+            return Ok(Pointcut::Reference(PointcutRef {
+                segments,
+                args: Vec::new(),
+            }));
+        }
+        // 引用实参（`move(fe)`）只能是逗号分隔的名字；别的写法更像未知的 designator。
+        let mut args = Vec::new();
+        let mut ok = true;
+        for part in trimmed.split(',') {
+            let part = part.trim();
+            if part.chars().all(is_ident_continue) && !part.is_empty() {
+                args.push(part.to_string());
+            } else {
+                ok = false;
+                break;
+            }
+        }
+        if !ok {
             return if segments.len() == 1 {
-                Err(PointcutError::UnsupportedDesignator(
-                    segments.pop().expect("one segment"),
-                ))
+                Err(self.unsupported(start, segments.pop().expect("one segment")))
             } else {
                 Err(malformed_at(
                     content_start,
-                    "a named pointcut reference takes no arguments",
+                    "named pointcut reference arguments must be identifiers",
                 ))
             };
         }
-        Ok(Pointcut::Reference(PointcutRef { segments }))
+        Ok(Pointcut::Reference(PointcutRef { segments, args }))
     }
 
     /// 跳过已经读入 `(` 之后的内容，返回不含外层括号的文本；引号里的括号不算结构。

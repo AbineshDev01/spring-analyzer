@@ -116,6 +116,8 @@ impl Client {
             "java-analyzer/classFile",
             "java-analyzer/projectClasspath",
             "java-analyzer/springBeanMarkers",
+            "java-analyzer/springBootMainClasses",
+            "java-analyzer/junitTests",
             "java-analyzer/springAopMarkers",
             "java-analyzer/springAopAdvised",
             "java-analyzer/springEventMarkers",
@@ -810,15 +812,178 @@ fn closed_files_are_decoded_with_the_module_encoding() {
     client.shutdown();
 }
 
+/// `java-analyzer/springBootMainClasses`：依赖 `org.springframework.boot:spring-boot` 的模块
+/// （这里用独立的本地仓库装一个空 jar，不碰 `~/.m2`）的主源码根里的主类。测试源码根和
+/// 没有 Boot 依赖的模块不算；`@SpringBootApplication` 的排前面。请求在导入完成前就发出：
+/// 服务器等导入完再回复，不返回空结果。
+#[test]
+fn spring_boot_main_classes_of_maven_project() {
+    let root_pom = "<project><modelVersion>4.0.0</modelVersion><groupId>g</groupId>\
+        <artifactId>parent</artifactId><version>1</version><packaging>pom</packaging>\
+        <modules><module>app</module><module>plain</module></modules></project>";
+    let app_pom = "<project><modelVersion>4.0.0</modelVersion><groupId>g</groupId>\
+        <artifactId>app</artifactId><version>1</version><dependencies>\
+        <dependency><groupId>org.springframework.boot</groupId>\
+        <artifactId>spring-boot</artifactId><version>3.4.5</version></dependency>\
+        </dependencies></project>";
+    let plain_pom = "<project><modelVersion>4.0.0</modelVersion><groupId>g</groupId>\
+        <artifactId>plain</artifactId><version>1</version></project>";
+    let application = "package demo;\n\n\
+        @org.springframework.boot.autoconfigure.SpringBootApplication\n\
+        public class DemoApplication {\n\
+        \x20   public static void main(String[] args) {}\n\
+        }\n";
+    let tool = "package demo;\n\npublic class ToolMain {\n    public static void main(String... args) {}\n}\n";
+    let test_main =
+        "package demo;\n\nclass TestMain {\n    public static void main(String[] args) {}\n}\n";
+    let plain_main =
+        "package plain;\n\npublic class PlainApp {\n    public static void main(String[] args) {}\n}\n";
+    let project = TempProject::new(&[
+        ("pom.xml", root_pom),
+        ("app/pom.xml", app_pom),
+        ("plain/pom.xml", plain_pom),
+        ("app/src/main/java/demo/DemoApplication.java", application),
+        ("app/src/main/java/demo/ToolMain.java", tool),
+        ("app/src/test/java/demo/TestMain.java", test_main),
+        ("plain/src/main/java/plain/PlainApp.java", plain_main),
+        // 空文件就行：导入只看它在不在
+        (
+            "repo/org/springframework/boot/spring-boot/3.4.5/spring-boot-3.4.5.jar",
+            "",
+        ),
+    ]);
+    let mut client = Client::start_with_options(
+        &project.root,
+        json!({}),
+        json!({
+            "maven": {
+                "useCli": false,
+                "localRepository": project.path("repo").to_string_lossy(),
+            }
+        }),
+    );
+    let result = client.request_raw("java-analyzer/springBootMainClasses", json!({}));
+    let classes = result["mainClasses"].as_array().expect("mainClasses");
+    let by_name = |name: &str| {
+        classes
+            .iter()
+            .find(|c| c["mainClass"] == name)
+            .unwrap_or_else(|| panic!("没有 {name}: {result}"))
+    };
+    // @SpringBootApplication 的排前面
+    let names: Vec<&str> = classes
+        .iter()
+        .map(|c| c["mainClass"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, vec!["demo.DemoApplication", "demo.ToolMain"]);
+    let app = by_name("demo.DemoApplication");
+    assert_eq!(app["module"], "app");
+    assert_eq!(
+        app["file"],
+        project
+            .url("app/src/main/java/demo/DemoApplication.java")
+            .as_str()
+    );
+    assert_eq!(app["line"], 3);
+    assert_eq!(app["range"]["start"], json!({ "line": 3, "character": 13 }));
+    assert_eq!(
+        app["mainMethod"]["start"],
+        json!({ "line": 4, "character": 23 })
+    );
+    assert_eq!(app["springBootApplication"], true);
+    let tool_main = by_name("demo.ToolMain");
+    assert_eq!(tool_main["module"], "app");
+    assert_eq!(tool_main["springBootApplication"], false);
+    // 测试源码根里的主类和非 Boot 模块的主类都不算
+    assert!(!names.contains(&"demo.TestMain"));
+    assert!(!names.contains(&"plain.PlainApp"));
+    client.shutdown();
+}
+
+/// `java-analyzer/junitTests`：测试源码根里的 JUnit 测试类和测试方法（含
+/// `@Nested` 内部类）；主源码根里的不算。导入完成前发出时等导入完再回复。
+#[test]
+fn junit_tests_of_maven_project() {
+    let pom = "<project><modelVersion>4.0.0</modelVersion><groupId>g</groupId>\
+        <artifactId>app</artifactId><version>1</version></project>";
+    let tests = "package demo;\n\n\
+        import org.junit.jupiter.api.Nested;\n\
+        import org.junit.jupiter.api.Test;\n\n\
+        class DemoTests {\n\
+        \x20   @Test\n\
+        \x20   void checks() {}\n\
+        \x20   void notAnnotated() {}\n\n\
+        \x20   @Nested\n\
+        \x20   class Inner {\n\
+        \x20       @Test\n\
+        \x20       void innerCheck() {}\n\
+        \x20   }\n\
+        }\n";
+    let main_root =
+        "package demo;\n\nclass MainRoot {\n    @org.junit.Test\n    public void nope() {}\n}\n";
+    let project = TempProject::new(&[
+        ("pom.xml", pom),
+        ("src/test/java/demo/DemoTests.java", tests),
+        ("src/main/java/demo/MainRoot.java", main_root),
+        ("repo/.keep", ""),
+    ]);
+    let mut client = Client::start_with_options(
+        &project.root,
+        json!({}),
+        json!({
+            "maven": {
+                "useCli": false,
+                "localRepository": project.path("repo").to_string_lossy(),
+            }
+        }),
+    );
+    let result = client.request_raw("java-analyzer/junitTests", json!({}));
+    let classes = result["tests"].as_array().expect("tests");
+    let names: Vec<&str> = classes
+        .iter()
+        .map(|c| c["class"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, vec!["demo.DemoTests", "demo.DemoTests$Inner"]);
+    let outer = &classes[0];
+    assert_eq!(outer["module"], "app");
+    assert_eq!(
+        outer["file"],
+        project.url("src/test/java/demo/DemoTests.java").as_str()
+    );
+    assert_eq!(outer["line"], 5);
+    let methods: Vec<&str> = outer["methods"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(methods, vec!["checks"]);
+    assert_eq!(outer["methods"][0]["line"], 7);
+    // 主源码根里的 @org.junit.Test 不算
+    assert!(!names.contains(&"demo.MainRoot"));
+    client.shutdown();
+}
+
 /// `java-analyzer/projectClasspath`：Maven 多模块工程的运行 / 测试类路径，和调试器算的一致。
 /// 请求在导入完成前就发出：服务器等导入完再回复，不返回空结果。
 #[test]
 fn project_classpath_of_maven_modules() {
     let root_pom = "<project><modelVersion>4.0.0</modelVersion><groupId>g</groupId>\
         <artifactId>parent</artifactId><version>1</version><packaging>pom</packaging>\
-        <modules><module>core</module><module>app</module></modules></project>";
+        <modules><module>app</module><module>core</module>\
+        <module>kit</module><module>api</module></modules></project>";
     let core_pom = "<project><modelVersion>4.0.0</modelVersion><groupId>g</groupId>\
-        <artifactId>core</artifactId><version>1</version></project>";
+        <artifactId>core</artifactId><version>1</version><dependencies>\
+        <dependency><groupId>g</groupId><artifactId>api</artifactId><version>1</version>\
+        <scope>provided</scope></dependency>\
+        <dependency><groupId>g</groupId><artifactId>kit</artifactId><version>1</version>\
+        <scope>test</scope></dependency></dependencies></project>";
+    let kit_pom = "<project><modelVersion>4.0.0</modelVersion><groupId>g</groupId>\
+        <artifactId>kit</artifactId><version>1</version><dependencies>\
+        <dependency><groupId>g</groupId><artifactId>core</artifactId><version>1</version></dependency>\
+        </dependencies></project>";
+    let api_pom = "<project><modelVersion>4.0.0</modelVersion><groupId>g</groupId>\
+        <artifactId>api</artifactId><version>1</version></project>";
     let app_pom = "<project><modelVersion>4.0.0</modelVersion><groupId>g</groupId>\
         <artifactId>app</artifactId><version>1</version>\
         <properties><project.build.sourceEncoding>UTF-8</project.build.sourceEncoding></properties>\
@@ -833,6 +998,8 @@ fn project_classpath_of_maven_modules() {
     let project = TempProject::new(&[
         ("pom.xml", root_pom),
         ("core/pom.xml", core_pom),
+        ("kit/pom.xml", kit_pom),
+        ("api/pom.xml", api_pom),
         ("app/pom.xml", app_pom),
         ("app/src/main/java/demo/Main.java", main),
         ("app/src/test/java/demo/MainTest.java", main_test),
@@ -870,6 +1037,24 @@ fn project_classpath_of_maven_modules() {
     assert_eq!(runtime["outputDirs"], strings(&["app/target/classes"]));
     assert_eq!(runtime["modulePaths"], json!([]));
     assert_eq!(runtime["encoding"], "UTF-8");
+    // runtime 只带主源码根；test 再加测试源码根
+    assert_eq!(runtime["sourceRoots"], strings(&["app/src/main/java"]));
+
+    let build_order = |result: &Value| -> Vec<String> {
+        let steps = result["buildOrder"].as_array().unwrap();
+        let step = |s: &Value| {
+            let name = s["module"].as_str().unwrap();
+            let root = project.path(name);
+            assert_eq!(s["projectRoot"], root.to_string_lossy().as_ref());
+            format!("{name} {}", s["scope"].as_str().unwrap())
+        };
+        steps.iter().map(step).collect()
+    };
+    // 依赖在前，自己在最后；api 是 core 的 provided 依赖，没编译过，不在类路径上，但编译 core 要用
+    assert_eq!(
+        build_order(&runtime),
+        ["api runtime", "core runtime", "app runtime"]
+    );
 
     // 测试源码里的文件默认按 test 算：测试输出目录在前，带上 test scope 的 test-jar 依赖
     let test = client.request_raw(
@@ -884,6 +1069,20 @@ fn project_classpath_of_maven_modules() {
     ]);
     assert_eq!(test["scope"], "test");
     assert_eq!(test["classPaths"], expected_test);
+    // test-jar 依赖要 core 的测试代码，它又要 kit，kit 要 core 的主代码
+    assert_eq!(
+        build_order(&test),
+        [
+            "api runtime",
+            "core runtime",
+            "app runtime",
+            "kit runtime",
+            "core test",
+            "app test"
+        ]
+    );
+    let expected_roots = strings(&["app/src/main/java", "app/src/test/java"]);
+    assert_eq!(test["sourceRoots"], expected_roots);
     // 模块目录加显式 scope 也行
     let by_dir = client.request_raw(
         "java-analyzer/projectClasspath",
@@ -1002,6 +1201,1551 @@ fn item<'a>(items: &'a [Value], label: &str) -> &'a Value {
         .iter()
         .find(|item| item["label"] == label)
         .unwrap_or_else(|| panic!("候选里没有 {label}"))
+}
+
+#[test]
+fn query_completion_follows_jpa_and_jdbc_string_sources() {
+    let main = [MAIN, r#"
+@jakarta.persistence.Entity(name = "Purchase")
+@jakarta.persistence.Table(name = "purchases")
+class Order {
+    @jakarta.persistence.Column(name = "order_number") String number;
+    Customer customer;
+}
+class Customer { String name; }
+class Queries {
+    @org.springframework.data.jpa.repository.Query("select p from Pur p where p.number = :number")
+    Object one(String number) { return null; }
+    @org.springframework.data.jpa.repository.Query("select p from Purchase p where p.nu = :num")
+    Object two(@org.springframework.data.repository.query.Param("number") String value) { return null; }
+    @org.springframework.data.jpa.repository.Query(value = "SELECT p.order_n FROM purchases p", nativeQuery = true)
+    Object three() { return null; }
+    @org.springframework.data.jpa.repository.Query("select p from Purchase p join p.customer c where c.na = :name")
+    Object four(String name) { return null; }
+    @org.springframework.data.jpa.repository.Query("select p from Purchase p where p.number = :#{#value.nu}")
+    Object template(Order value) { return null; }
+    void run(org.springframework.jdbc.core.simple.JdbcClient jdbc) {
+        final String part = "l.event_nam";
+        String sql = "SELECT " + part + " FROM audit_log l";
+        jdbc.sql(sql);
+        String shared = Statements.LOG;
+        jdbc.sql(shared);
+        String assigned;
+        assigned = "SELECT l.event_n FROM audit_log l";
+        jdbc.sql(assigned);
+        jdbc.sql("""
+                SELECT * FROM audit_lo
+                """);
+        String unrelated = "select * from purchas";
+    }
+}
+"#].concat();
+    let statements = "package app; class Statements { static final String LOG = \"SELECT l.event_na FROM audit_log l\"; }";
+    let project = TempProject::new(&[
+        ("java-analyzer.toml", MANUAL_CONFIG), ("src/app/Greeter.java", GREETER), ("src/app/Main.java", &main),
+        ("src/app/Statements.java", statements),
+        ("src/main/resources/db/migration/V1__audit.sql", "CREATE TABLE audit_log (id bigint PRIMARY KEY, event_name text NOT NULL);") ,
+        ("src/jakarta/persistence/Entity.java", "package jakarta.persistence; public @interface Entity { String name() default \"\"; }"),
+        ("src/jakarta/persistence/Table.java", "package jakarta.persistence; public @interface Table { String name() default \"\"; }"),
+        ("src/jakarta/persistence/Column.java", "package jakarta.persistence; public @interface Column { String name() default \"\"; }"),
+        ("src/org/springframework/data/jpa/repository/Query.java", "package org.springframework.data.jpa.repository; public @interface Query { String value(); boolean nativeQuery() default false; }"),
+        ("src/org/springframework/data/repository/query/Param.java", "package org.springframework.data.repository.query; public @interface Param { String value(); }"),
+        ("src/org/springframework/jdbc/core/simple/JdbcClient.java", "package org.springframework.jdbc.core.simple; public interface JdbcClient { Object sql(String text); }"),
+    ]);
+    let mut client = Client::start(&project.root, json!({}));
+    let url = project.url("src/app/Main.java");
+    let statements_url = project.url("src/app/Statements.java");
+    client.open(&url, &main);
+    client.open(&statements_url, statements);
+    wait_until_loaded(&mut client, &project);
+    for (uri, text, needle, name) in [
+        (&url, main.as_str(), "from Pur ", "Purchase"),
+        (&url, main.as_str(), "p.nu =", "number"),
+        (&url, main.as_str(), "= :num\"", "number"),
+        (&url, main.as_str(), "p.order_n", "order_number"),
+        (&url, main.as_str(), "c.na =", "name"),
+        (&url, main.as_str(), "l.event_nam", "event_name"),
+        (&url, main.as_str(), "l.event_n FROM", "event_name"),
+        (&url, main.as_str(), "FROM audit_lo\n", "audit_log"),
+        (&statements_url, statements, "l.event_na", "event_name"),
+    ] {
+        let prefix = needle
+            .trim_end_matches(" FROM")
+            .trim_end_matches(['\n', '"', ' ', '=']);
+        let result = client.request_raw("textDocument/completion", json!({"textDocument": {"uri": uri}, "position": position_of(text, needle, 0, prefix.len() as u32)}));
+        let result = result["items"].as_array().unwrap();
+        assert!(
+            result.iter().any(|item| item["label"] == name),
+            "{needle}: expected {name}, got {result:?}"
+        );
+    }
+    let result = client.request_raw(
+        "textDocument/completion",
+        json!({"textDocument": {"uri": url}, "position": position_of(&main, "purchas\"", 0, 7)}),
+    );
+    assert!(!result.to_string().contains("purchases"));
+    let result = client.request_raw(
+        "textDocument/completion",
+        json!({"textDocument": {"uri": url}, "position": position_of(&main, "#{#value.nu", 0, 2)}),
+    );
+    assert!(
+        result["items"].as_array().is_some_and(Vec::is_empty),
+        "{result}"
+    );
+}
+
+#[test]
+fn native_sql_reports_syntax_errors_at_the_query_source() {
+    let main = [
+        MAIN,
+        r#"
+class SqlDiagnostics {
+    @org.springframework.data.jpa.repository.Query(value = "SELECT * FROM", nativeQuery = true)
+    Object annotated() { return null; }
+    void run(org.springframework.jdbc.core.simple.JdbcClient jdbc, String runtime, boolean flag) {
+        String sql = "select ";
+        jdbc.sql(sql);
+        jdbc.sql(sql);
+        String assigned;
+        assigned = "SELECT * " + "FROM";
+        jdbc.sql(assigned);
+        jdbc.sql("""
+            SELECT * FROM docs WHERE (
+            """);
+        jdbc.sql("SELECT metadata->>'key' FROM docs WHERE id = :id LIMIT ?");
+        jdbc.sql("SELECT `key` FROM docs WHERE id = ?");
+        jdbc.sql("SELECT 1");
+        jdbc.sql("SELECT * FROM WHERE");
+        jdbc.sql("SELECT 1 WHERE AND");
+        jdbc.sql("SELECT * FROM docs WHERE id =");
+        jdbc.sql("SELECT * FROM \"WHERE\"");
+        jdbc.sql("SELECT " + runtime);
+        String mutable = "SELECT ";
+        if (flag) mutable = "SELECT 1";
+        jdbc.sql(mutable);
+        String unrelated = "SELECT ";
+    }
+}
+"#,
+    ]
+    .concat();
+    let project = TempProject::new(&[
+        ("java-analyzer.toml", MANUAL_CONFIG), ("src/app/Greeter.java", GREETER),
+        ("src/app/Main.java", &main),
+        ("src/org/springframework/jdbc/core/simple/JdbcClient.java", "package org.springframework.jdbc.core.simple; public interface JdbcClient { Object sql(String text); }"),
+        ("src/org/springframework/data/jpa/repository/Query.java", "package org.springframework.data.jpa.repository; public @interface Query { String value(); boolean nativeQuery() default false; }"),
+    ]);
+    let mut client = Client::start(&project.root, json!({"textDocument":{"diagnostic":{}}}));
+    let url = project.url("src/app/Main.java");
+    client.open(&url, &main);
+    wait_until_loaded(&mut client, &project);
+    let report = client.request_raw(
+        "textDocument/diagnostic",
+        json!({"textDocument":{"uri":url}}),
+    );
+    let mut starts: Vec<_> = report["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|item| item["message"].as_str().unwrap().starts_with("SQL:"))
+        .map(|item| item["range"]["start"].clone())
+        .collect();
+    starts.sort_by_key(|pos| pos["line"].as_u64().unwrap());
+    assert_eq!(
+        starts,
+        [
+            position_of(&main, "FROM\", nativeQuery", 0, 0),
+            position_of(&main, "select ", 0, 0),
+            position_of(&main, "FROM\";", 0, 0),
+            position_of(&main, "WHERE (", 0, 6),
+            position_of(&main, "WHERE\");", 0, 0),
+            position_of(&main, "AND\");", 0, 0),
+            position_of(&main, "=\");", 0, 0),
+        ],
+        "{report}"
+    );
+}
+
+#[test]
+fn query_binding_completion_follows_the_query_and_parameter_container() {
+    let main = [MAIN, r#"
+class Bindings {
+    void run(org.springframework.jdbc.core.simple.JdbcClient jdbc,
+             jakarta.persistence.EntityManager em,
+             org.springframework.jdbc.core.namedparam.NamedParameterJdbcOperations template,
+             org.springframework.r2dbc.core.DatabaseClient reactive) {
+        String sql = "select ':ignored', value::text from docs where id = :docId and owner = :ownerId /* :hidden */";
+        var stmt = jdbc.sql(sql).param("ownerId", 1);
+        stmt.param("doc", 2);
+        em.createQuery("select u from User u where u.id = :userId").setParameter("user", 1);
+        em.createNativeQuery(sql).setParameter("doc", 1);
+        template.update(sql, java.util.Map.of("doc", 1, "owner", 2));
+        template.update(sql, new org.springframework.jdbc.core.namedparam.MapSqlParameterSource().addValue("own", 1));
+        var parameters = new org.springframework.jdbc.core.namedparam.MapSqlParameterSource();
+        parameters.addValue("doc", 1);
+        template.update(sql, parameters);
+        var map = new java.util.HashMap<String, Object>();
+        map.put("own", 1);
+        template.update(sql, map);
+        jdbc.sql(sql).params(java.util.Map.of("own", 1));
+        template.update(sql, java.util.Map.ofEntries(java.util.Map.entry("doc", 1)));
+        reactive.sql("select * from docs where id = :reactiveId").bind("react", 1);
+        jdbc.sql(sql).param("", 1);
+        jdbc.sql("select ?").param("", 1);
+        unrelated("doc", 1);
+    }
+    void unrelated(String name, Object value) {}
+}
+"#].concat();
+    let project = TempProject::new(&[
+        ("java-analyzer.toml", MANUAL_CONFIG), ("src/app/Greeter.java", GREETER), ("src/app/Main.java", &main),
+        ("src/org/springframework/jdbc/core/simple/JdbcClient.java", "package org.springframework.jdbc.core.simple; public interface JdbcClient { StatementSpec sql(String sql); interface StatementSpec { StatementSpec param(String name, Object value); StatementSpec params(java.util.Map<String, ?> params); } }"),
+        ("src/jakarta/persistence/EntityManager.java", "package jakarta.persistence; public interface EntityManager { Query createQuery(String sql); Query createNativeQuery(String sql); }"),
+        ("src/jakarta/persistence/Query.java", "package jakarta.persistence; public interface Query { Query setParameter(String name, Object value); }"),
+        ("src/org/springframework/jdbc/core/namedparam/NamedParameterJdbcOperations.java", "package org.springframework.jdbc.core.namedparam; public interface NamedParameterJdbcOperations { int update(String sql, java.util.Map<String, ?> params); int update(String sql, MapSqlParameterSource params); }"),
+        ("src/org/springframework/jdbc/core/namedparam/MapSqlParameterSource.java", "package org.springframework.jdbc.core.namedparam; public class MapSqlParameterSource { public MapSqlParameterSource addValue(String name, Object value) { return this; } }"),
+        ("src/org/springframework/r2dbc/core/DatabaseClient.java", "package org.springframework.r2dbc.core; public interface DatabaseClient { GenericExecuteSpec sql(String sql); interface GenericExecuteSpec { GenericExecuteSpec bind(String name, Object value); } }"),
+    ]);
+    let mut client = Client::start(&project.root, json!({}));
+    let url = project.url("src/app/Main.java");
+    client.open(&url, &main);
+    wait_until_loaded(&mut client, &project);
+    for (needle, delta, expected) in [
+        ("stmt.param(\"doc", 15, &["docId"][..]),
+        ("setParameter(\"user", 18, &["userId"]),
+        ("setParameter(\"doc", 17, &["docId"]),
+        ("Map.of(\"doc", 11, &["docId"]),
+        ("1, \"owner", 9, &["ownerId"]),
+        (".addValue(\"own", 14, &["ownerId"]),
+        ("parameters.addValue(\"doc", 24, &["docId"]),
+        ("map.put(\"own", 12, &["ownerId"]),
+        ("Map.of(\"own", 11, &["ownerId"]),
+        ("Map.entry(\"doc", 14, &["docId"]),
+        (".bind(\"react", 12, &["reactiveId"]),
+        (".param(\"\"", 8, &["docId", "ownerId"]),
+    ] {
+        let result = client.request_raw(
+            "textDocument/completion",
+            json!({"textDocument":{"uri":url}, "position":position_of(&main, needle, 0, delta)}),
+        );
+        let items = result["items"].as_array().unwrap();
+        let labels: Vec<_> = items
+            .iter()
+            .map(|item| item["label"].as_str().unwrap())
+            .collect();
+        assert_eq!(labels, expected, "{needle}: {result}");
+        assert!(items
+            .iter()
+            .all(|item| item["textEdit"]["newText"] == item["label"]));
+    }
+    for needle in ["unrelated(\"doc", "select ?\").param(\"\""] {
+        let delta = needle.len() - usize::from(needle.ends_with("\"\""));
+        let result = client.request_raw("textDocument/completion", json!({"textDocument":{"uri":url}, "position":position_of(&main, needle, 0, delta as u32)}));
+        assert!(
+            result["items"].as_array().unwrap().is_empty(),
+            "{needle}: {result}"
+        );
+    }
+}
+
+#[test]
+fn query_execution_warns_for_provably_unbound_parameters() {
+    let main = [MAIN, r#"
+class Unbound {
+    void run(org.springframework.jdbc.core.simple.JdbcClient jdbc, jakarta.persistence.EntityManager em,
+             org.springframework.jdbc.core.namedparam.NamedParameterJdbcOperations template,
+             org.springframework.jdbc.core.JdbcOperations classic,
+             java.util.Map<String, Object> runtime) {
+        String sql = "select * from docs where id = :docId and owner = :ownerId";
+        String byId = "select * from documents where id = :id";
+        jdbc.sql(byId)
+            .param("");
+        jdbc.sql(byId).param("id", "");
+        jdbc.sql("select * from documents where id = ?").param("");
+        jdbc.sql(runtime.toString()).param("");
+        jdbc.sql(sql).param("docId", 1).update();
+        jdbc.sql(sql).param("docId", 1).param("ownerId", 2).update();
+        jdbc.sql(sql).params(runtime).update();
+        jdbc.sql(sql).param("docId", 1);
+        var stmt = jdbc.sql(sql);
+        stmt.param("docId", 1);
+        stmt.param("ownerId", 2);
+        stmt.update();
+        var partial = jdbc.sql(sql);
+        partial.param("docId", 1);
+        partial.update();
+        var escaping = jdbc.sql(sql);
+        bindElsewhere(escaping);
+        escaping.update();
+        jdbc.sql("select * from docs where id = ? and owner = ?").param(1).update();
+        jdbc.sql("select * from docs where id = ? and owner = ?").param(1).param(2).update();
+        jdbc.sql(sql).query();
+        jdbc.sql(sql).param("docId", 1).query().listOfRows();
+        classic.update("select * from docs where id = ? and owner = ?", 1);
+        classic.update("select * from docs where id = ? and owner = ?", 1, 2);
+        em.createQuery("select u from User u where u.id = :userId").getResultList();
+        em.createNativeQuery("select * from docs where id = ?1 and owner = ?2").setParameter(1, 1).getResultList();
+        template.update(sql, java.util.Map.of("ownerId", 1));
+        template.update(sql, runtime);
+    }
+    void bindElsewhere(Object stmt) {}
+}
+"#].concat();
+    let project = TempProject::new(&[
+        ("java-analyzer.toml", MANUAL_CONFIG), ("src/app/Greeter.java", GREETER), ("src/app/Main.java", &main),
+        ("src/org/springframework/jdbc/core/simple/JdbcClient.java", "package org.springframework.jdbc.core.simple; public interface JdbcClient { StatementSpec sql(String sql); interface StatementSpec { StatementSpec param(Object value); StatementSpec param(String name, Object value); StatementSpec params(java.util.Map<String, ?> values); int update(); ResultQuerySpec query(); } interface ResultQuerySpec { Object listOfRows(); } }"),
+        ("src/org/springframework/jdbc/core/JdbcOperations.java", "package org.springframework.jdbc.core; public interface JdbcOperations { int update(String sql, Object... args); }"),
+        ("src/jakarta/persistence/EntityManager.java", "package jakarta.persistence; public interface EntityManager { Query createQuery(String sql); Query createNativeQuery(String sql); }"),
+        ("src/jakarta/persistence/Query.java", "package jakarta.persistence; public interface Query { Query setParameter(int position, Object value); Object getResultList(); }"),
+        ("src/org/springframework/jdbc/core/namedparam/NamedParameterJdbcOperations.java", "package org.springframework.jdbc.core.namedparam; public interface NamedParameterJdbcOperations { int update(String sql, java.util.Map<String, ?> params); }"),
+    ]);
+    let mut client = Client::start(&project.root, json!({"textDocument":{"diagnostic":{}}}));
+    let url = project.url("src/app/Main.java");
+    client.open(&url, &main);
+    wait_until_loaded(&mut client, &project);
+    let report = client.request_raw(
+        "textDocument/diagnostic",
+        json!({"textDocument":{"uri":url}}),
+    );
+    let warnings: Vec<_> = report["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|item| {
+            item["message"]
+                .as_str()
+                .unwrap()
+                .contains("Unbound query parameter")
+        })
+        .map(|item| {
+            assert_eq!(item["severity"], 2);
+            assert_eq!(item["code"], "unbound-query-parameter");
+            item["message"].as_str().unwrap()
+        })
+        .collect();
+    let binding_warnings: Vec<_> = report["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|item| {
+            item["message"]
+                .as_str()
+                .unwrap()
+                .contains("binds a positional value")
+        })
+        .collect();
+    assert_eq!(binding_warnings.len(), 1, "{report}");
+    assert_eq!(binding_warnings[0]["severity"], 2);
+    assert_eq!(
+        binding_warnings[0]["range"]["start"],
+        position_of(&main, ".param(\"\");", 0, 1)
+    );
+    assert!(binding_warnings[0]["message"]
+        .as_str()
+        .unwrap()
+        .contains("`:id`"));
+    assert_eq!(
+        warnings,
+        [
+            "SQL: Unbound query parameter `:ownerId`",
+            "SQL: Unbound query parameter `:ownerId`",
+            "SQL: Unbound query parameter `? at position 2`",
+            "SQL: Unbound query parameter `:ownerId`",
+            "SQL: Unbound query parameter `? at position 2`",
+            "JPQL: Unbound query parameter `:userId`",
+            "SQL: Unbound query parameter `?2`",
+            "SQL: Unbound query parameter `:docId`",
+        ],
+        "{report}"
+    );
+}
+
+#[test]
+fn query_semantic_tokens_follow_recognized_query_sources() {
+    let main = [MAIN, r#"
+class QueryColors {
+    @org.springframework.data.jpa.repository.Query("select u from User u where u.id = :id")
+    Object jpql(long id) { return null; }
+    @org.springframework.data.jpa.repository.Query("select x from #{#entityName} x where x.id = :#{#request.queryId}")
+    Object templated(Object request) { return null; }
+    @org.springframework.data.jpa.repository.Query(value = "SELECT \"order\" FROM orders LIMIT 3", nativeQuery = true)
+    Object nativeSql() { return null; }
+    void run(jakarta.persistence.EntityManager em) {
+        String sql;
+        sql = "SELECT 'it''s fine' FROM " + "orders";
+        em.createNativeQuery(sql);
+        em.createQuery("DELETE FROM User u WHERE u.id = ?1");
+        em.createNativeQuery("""
+            /* a comment
+               second line */
+            SELECT * FROM orders
+            """);
+        em.createNativeQuery(QueryText.SHARED);
+        String unrelated = "SELECT uncolored FROM orders";
+    }
+}
+"#].concat();
+    let shared = "package app; class QueryText { static final String SHARED = \"SELECT * FROM shared_orders\"; }";
+    let project = TempProject::new(&[
+        ("java-analyzer.toml", MANUAL_CONFIG), ("src/app/Greeter.java", GREETER),
+        ("src/app/Main.java", &main), ("src/app/QueryText.java", shared),
+        ("src/jakarta/persistence/EntityManager.java", "package jakarta.persistence; public interface EntityManager { Object createQuery(String q); Object createNativeQuery(String q); }"),
+        ("src/org/springframework/data/jpa/repository/Query.java", "package org.springframework.data.jpa.repository; public @interface Query { String value(); boolean nativeQuery() default false; }"),
+    ]);
+    let mut client = Client::start(&project.root, json!({}));
+    let url = project.url("src/app/Main.java");
+    let shared_url = project.url("src/app/QueryText.java");
+    client.open(&url, &main);
+    client.open(&shared_url, shared);
+    wait_until_loaded(&mut client, &project);
+
+    let full = client.request_raw(
+        "textDocument/semanticTokens/full",
+        json!({"textDocument": {"uri": url}}),
+    );
+    let tokens = decode_semantic_token_types(&main, &full["data"]);
+    for (word, kind) in [
+        ("select", "keyword"),
+        ("User", "class"),
+        (":id", "parameter"),
+        ("LIMIT", "keyword"),
+        ("3", "number"),
+        ("\\\"order\\\"", "property"),
+        ("'it''s fine'", "string"),
+        ("DELETE", "keyword"),
+        ("?1", "parameter"),
+        ("#entityName", "variable"),
+        ("#request", "variable"),
+        ("queryId", "property"),
+        ("/* a comment", "comment"),
+        ("               second line */", "comment"),
+    ] {
+        assert!(
+            tokens.contains(&(word, kind)),
+            "missing {word:?} ({kind}): {tokens:?}"
+        );
+    }
+    assert_eq!(
+        tokens
+            .iter()
+            .filter(|&&(word, kind)| (word, kind) == ("SELECT", "keyword"))
+            .count(),
+        3
+    );
+    assert!(!tokens.iter().any(|&(word, _)| word == "uncolored"));
+
+    let range = client.request_raw(
+        "textDocument/semanticTokens/range",
+        json!({
+            "textDocument": {"uri": url}, "range": {
+                "start": position_of(&main, "SELECT 'it''s fine'", 0, 0),
+                "end": position_of(&main, "em.createNativeQuery(sql)", 0, 0),
+            }
+        }),
+    );
+    let tokens = decode_semantic_token_types(&main, &range["data"]);
+    assert!(tokens.contains(&("orders", "class")), "{tokens:?}");
+    assert!(!tokens.iter().any(|&(word, _)| word == "DELETE"));
+
+    let full = client.request_raw(
+        "textDocument/semanticTokens/full",
+        json!({"textDocument": {"uri": shared_url}}),
+    );
+    assert!(
+        decode_semantic_token_types(shared, &full["data"]).contains(&("shared_orders", "class"))
+    );
+}
+
+fn decode_semantic_token_types<'a>(text: &'a str, data: &Value) -> Vec<(&'a str, &'static str)> {
+    let lines: Vec<_> = text.lines().collect();
+    let (mut line, mut start) = (0, 0);
+    data.as_array()
+        .unwrap()
+        .as_chunks::<5>()
+        .0
+        .iter()
+        .map(|token| {
+            let field = |index: usize| token[index].as_u64().unwrap() as usize;
+            line += field(0);
+            start = if field(0) == 0 {
+                start + field(1)
+            } else {
+                field(1)
+            };
+            (
+                &lines[line][start..start + field(2)],
+                crate::proto::TOKEN_TYPES[field(3)],
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn spel_parser_calls_offer_completion_hover_and_navigation() {
+    let main = [MAIN, r##"
+class ParserCases {
+    @org.springframework.beans.factory.annotation.Value("plainTemplate ${plainProperty} #{#root.name ?: \"fallback\"}")
+    String value;
+    @org.springframework.security.access.prepost.PreAuthorize("@accessBean.check(#username) and true")
+    @org.springframework.cache.annotation.Cacheable(value = "#plainCache", key = "#cacheId")
+    Object cached(String cacheId, String username) { return null; }
+    Object run(org.springframework.expression.spel.standard.SpelExpressionParser parser) {
+        String unrelated = "#{#plainJava + 7}";
+        parser.parseExpression("T(java.lang.Math).PI");
+        parser.parseExpression("new java.lang.Strin");
+        parser.parseExpression("{1, 2}.![#this + 1]");
+        parser.parseExpression("literal #{T(Math).PI}", new org.springframework.expression.common.TemplateParserContext());
+        parser.parseExpression("literal %{T(Math).PI2}", new org.springframework.expression.common.TemplateParserContext("%{", "}"));
+        return parser.parseExpression("1 + ");
+    }
+}
+"##].concat();
+    let project = TempProject::new(&[
+        ("java-analyzer.toml", MANUAL_CONFIG),
+        ("src/app/Greeter.java", GREETER),
+        ("src/app/Main.java", &main),
+        (
+            "src/org/springframework/expression/spel/standard/SpelExpressionParser.java",
+            "package org.springframework.expression.spel.standard; public class SpelExpressionParser { public Object parseExpression(String value) { return null; } public Object parseExpression(String value, org.springframework.expression.common.TemplateParserContext context) { return null; } }",
+        ),
+        ("src/org/springframework/expression/common/TemplateParserContext.java", "package org.springframework.expression.common; public class TemplateParserContext { public TemplateParserContext() {} public TemplateParserContext(String prefix, String suffix) {} }"),
+        ("src/org/springframework/beans/factory/annotation/Value.java", "package org.springframework.beans.factory.annotation; public @interface Value { String value(); }"),
+        ("src/org/springframework/security/access/prepost/PreAuthorize.java", "package org.springframework.security.access.prepost; public @interface PreAuthorize { String value(); }"),
+        ("src/org/springframework/cache/annotation/Cacheable.java", "package org.springframework.cache.annotation; public @interface Cacheable { String value(); String key(); }"),
+    ]);
+    let mut client = Client::start(&project.root, json!({"textDocument": {"diagnostic": {}}}));
+    let url = project.url("src/app/Main.java");
+    client.open(&url, &main);
+    wait_until_loaded(&mut client, &project);
+    let params = |needle, delta| json!({"textDocument": {"uri": url}, "position": position_of(&main, needle, 0, delta)});
+    let full = client.request_raw(
+        "textDocument/semanticTokens/full",
+        json!({"textDocument": {"uri": url}}),
+    );
+    let tokens = decode_semantic_token_types(&main, &full["data"]);
+    for expected in [
+        ("#root", "variable"),
+        ("name", "property"),
+        ("?:", "operator"),
+        ("\\\"fallback\\\"", "string"),
+        ("@accessBean", "property"),
+        ("check", "method"),
+        ("#username", "variable"),
+        ("and", "operator"),
+        ("true", "keyword"),
+        ("#cacheId", "variable"),
+        ("java.lang.Math", "class"),
+        ("![", "operator"),
+        ("#this", "variable"),
+        ("1", "number"),
+        ("PI2", "property"),
+    ] {
+        assert!(
+            tokens.contains(&expected),
+            "missing {expected:?}: {tokens:?}"
+        );
+    }
+    assert!(!tokens.iter().any(|(text, _)| [
+        "plainTemplate",
+        "plainProperty",
+        "#plainCache",
+        "#plainJava"
+    ]
+    .contains(text)));
+    let range = client.request_raw("textDocument/semanticTokens/range", json!({
+        "textDocument": {"uri": url},
+        "range": {"start": position_of(&main, "#root.name", 0, 0), "end": position_of(&main, "#root.name", 0, 10)}
+    }));
+    assert_eq!(
+        decode_semantic_token_types(&main, &range["data"]),
+        [("#root", "variable"), ("name", "property")]
+    );
+    let completion =
+        client.request_raw("textDocument/completion", params("new java.lang.Strin", 19));
+    item(completion["items"].as_array().unwrap(), "java.lang.String");
+    let hover = client.request_raw("textDocument/hover", params(".PI", 2));
+    assert!(hover.to_string().contains("double PI"), "{hover}");
+    let definition = client.request_raw("textDocument/definition", params(".PI", 2));
+    assert!(definition.to_string().contains("Math"), "{definition}");
+    let template = client.request_raw("textDocument/completion", params("%{T(Math).PI2", 12));
+    item(template["items"].as_array().unwrap(), "PI");
+    let report = client.request_raw(
+        "textDocument/diagnostic",
+        json!({"textDocument": {"uri": url}}),
+    );
+    assert!(
+        report.to_string().contains("SpEL: expected expression"),
+        "{report}"
+    );
+}
+
+#[test]
+fn jpql_query_parameter_metadata_matches_spring_data() {
+    let main = r#"package app;
+import java.util.List;
+import org.springframework.data.domain.PageRequest;
+import org.springframework.data.jpa.repository.Query;
+import org.springframework.data.repository.Repository;
+import org.springframework.data.repository.query.Param;
+import static app.Bindings.USER;
+@jakarta.persistence.Entity class AppUser { long id; }
+final class Bindings { static final String USER = "user"; static final String ID = USER + "Id"; }
+interface Queries extends Repository<AppUser, Long> {
+    @Query("select a from AppUser a where a.id = :userId") AppUser constant(@Param(Bindings.ID) long value);
+    @Query("select a from AppUser a where a.id = :inlineId") AppUser inline(@Param(value = "inline" + "Id") long value);
+    @Query("select a from AppUser a where a.id = :value") AppUser unresolved(@Param(Bindings.MISSING) long value);
+    @Query("select a from AppUser a where a.id = ?1") List<AppUser> pageable(PageRequest pagination, long id);
+    @Query("select a from AppUser a where type(a) = ?1 and a.id = ?2") List<AppUser> array(PageRequest[] requests, long id);
+    @Query("select a from AppUser a where a.id = ?1") <T> List<T> dynamic(Class<T> projection, long id);
+    @Query("select a from AppUser a where a.id = ?1") <T> T direct(Class<T> projection, long id);
+    @Query("select a from AppUser a where a.id = ?2") List<AppUser> badPageable(PageRequest pagination, long id);
+    @Query("select a from AppUser a where a.id = ?2") <T> List<T> badDynamic(Class<T> projection, long id);
+    @Query("select a from AppUser a where type(a) = :projection") <T> T[] arrayReturn(Class<T> projection);
+    @Query("select a from AppUser a where type(a) = :projection") <T extends AppUser> T domain(Class<T> projection);
+    @Query("select a from AppUser a where type(a) = :kind") <T> T explicit(@Param("kind") Class<T> projection);
+    @Query("select a from AppUser a where type(a) = :kind") AppUser wildcard(Class<?> kind);
+    @Query("select a from AppUser a where type(a) = :kind") AppUser implementation(Class<AppUser> kind);
+    @Query("select a from AppUser a where a.id = :bogus") <T> List<T> complete(PageRequest pagination, Class<T> projection, @Param(Bindings.ID) long value);
+    @Query("select a from AppUser a where a.id = :userId") AppUser concatenated(@Param(USER + "Id") long value);
+    @Query("select a from AppUser a where a.id = ?1 and a.id = ?2") AppUser unresolvedPosition(@Param(Bindings.MISSING) long first, long second);
+    @Query("select a from AppUser a where a.id = ?1") <T> Iterable<T> iterable(Class<T> projection, long id);
+    @Query("select a from AppUser a where a.id = ?2") List<String> concreteProjection(Class<String> projection, long id);
+}
+"#;
+    let project = TempProject::new(&[
+        ("src/app/Main.java", MAIN),
+        ("src/app/Greeter.java", GREETER),
+        ("src/app/Queries.java", main),
+        ("src/jakarta/persistence/Entity.java", "package jakarta.persistence; public @interface Entity { String name() default \"\"; }"),
+        ("src/org/springframework/data/domain/Pageable.java", "package org.springframework.data.domain; public interface Pageable {}"),
+        ("src/org/springframework/data/domain/PageRequest.java", "package org.springframework.data.domain; public class PageRequest implements Pageable {}"),
+        ("src/org/springframework/data/jpa/repository/Query.java", "package org.springframework.data.jpa.repository; public @interface Query { String value(); }"),
+        ("src/org/springframework/data/repository/Repository.java", "package org.springframework.data.repository; public interface Repository<T, ID> {}"),
+        ("src/org/springframework/data/repository/query/Param.java", "package org.springframework.data.repository.query; public @interface Param { String value(); }"),
+    ]);
+    let mut client = Client::start(&project.root, json!({"textDocument": {"diagnostic": {}}}));
+    client.open(&project.url("src/app/Main.java"), MAIN);
+    let url = project.url("src/app/Queries.java");
+    client.open(&url, main);
+    wait_until_loaded(&mut client, &project);
+    let report = client.request_raw(
+        "textDocument/diagnostic",
+        json!({"textDocument": {"uri": url}}),
+    );
+    let mut problems = report["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|item| {
+            let message = item["message"].as_str()?.strip_prefix("JPQL: ")?;
+            let line = item["range"]["start"]["line"].as_u64()?;
+            Some((line, message))
+        })
+        .collect::<Vec<_>>();
+    problems.sort_unstable();
+    assert_eq!(
+        problems,
+        [
+            (12, "unknown named parameter `:value`"),
+            (17, "no bindable parameter at position 2"),
+            (18, "no bindable parameter at position 2"),
+            (24, "unknown named parameter `:bogus`"),
+            (28, "no bindable parameter at position 2"),
+        ],
+        "{report}"
+    );
+    let completion = client.request_raw(
+        "textDocument/completion",
+        json!({"textDocument": {"uri": url}, "position": position_of(main, ":bogus", 0, 1)}),
+    );
+    let labels = completion["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["label"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(labels, ["userId"], "{completion}");
+}
+
+#[test]
+fn jpql_diagnostics_resolve_entities_aliases_properties_and_bindings() {
+    let main = r##"package app;
+import org.springframework.data.jpa.repository.Query;
+import org.springframework.data.repository.query.Param;
+@jakarta.persistence.Entity class AppUser { long id; String name; Role role; boolean enabled; }
+interface Queries {
+    @Query("select c from AppUser a") Object badAlias();
+    @Query("select a from AppUsr a") Object badEntity();
+    @Query("select a.nmae from AppUser a") Object badProperty();
+    @Query("select a from AppUser a where a.id = :wrong") Object badBinding(@Param("id") long value);
+    @Query("select a from AppUser a where a.id = ?2") Object badPosition(long id);
+    @Query("select a from AppUser a where a.id = ?1 and a.name = :name") Object mixed(long id, String name);
+    @Query("select a from AppUser a where exists (select b from AppUser b where b.id = a.id) and b.id = 1") Object badScope();
+    @Query("select a from AppUser a where a.id = :id") Object good(@Param("id") long renamed);
+    @Query("select count(a) from AppUser a where exists (select b from AppUser b where b.id = a.id)") Object correlated();
+    @Query("select a from AppUser a where a.id = ?1") Object positional(long id);
+    @Query("select a from AppUser a where a.name = ':notAParam'") Object quoted();
+    @Query("select a from AppUser a where a.role = ADMIN") Object enumLiteral();
+    @Query("select cast(a.id as String) as userId from AppUser a order by userId") Object castAndAlias();
+    @Query("select c from AppUser a, AppUser b") Object badCrossRootAlias();
+    @Query("select a from AppUser a join a.missing b") Object badJoin();
+    @Query(value = "select a from AppUser a where a.id = :id", countQuery = "select count(a) from AppUser a where a.id = :wrong") Object badCount(long id);
+    @Query("select a from AppUser a where a.name like %:name%") Object like(String name);
+    @Query("select a from AppUser a where a.name like %:wrong%") Object badLike(String name);
+    @Query("select a from AppUser a where a.id = :name") Object badBindingType(@Param("name") String value);
+    @Query("select a from AppUser a where a.id = ?1") Object badPositionalType(boolean value);
+    @Query("select a from AppUser a where a.id = 'abc'") Object badLiteralType();
+    @Query("select a from AppUser a where a.name = a.id") Object badPathType();
+    @Query("select a from AppUser a where :id = a.id") Object goodReversed(int id);
+    @Query("select a from AppUser a where a.id = 1.5") Object numericPromotion();
+    @Query("select a from AppUser a where a.name = :name") Object goodString(String name);
+    @Query("select a from AppUser a where a.id like :id") Object badLikeType(long id);
+    @Query("select a from AppUser a where (a.name = :name)") Object goodGrouping(String name);
+    @Query("select a from AppUser a where (a.id = 'abc')") Object badGroupedType();
+    @Query("select a from AppUser a where a.id in :ids") Object goodList(java.util.List<Long> ids);
+    @Query("select a from AppUser a where a.id in (:ids)") Object badList(java.util.List<String> ids);
+    @Query("select a from AppUser a where a.id in (1, 'abc')") Object badInLiteral();
+    @Query("select a from AppUser a where a.id in (select b.id from AppUser b)") Object goodInSubquery();
+    @Query("select x.displayName from Profile x") Object propertyAccess();
+    @Query("select x.storage from Profile x") Object badBackingField();
+    @Query("select x.hidden from Profile x") Object badTransientGetter();
+    @Query("select x.displayName from Account x") Object badNonPersistentGetter();
+    @Query("select x.storage from Account x") Object fieldAccess();
+    default void direct(jakarta.persistence.EntityManager em) { em.createQuery("from AppUser a where a.id = ?2"); }
+    default void consecutive(jakarta.persistence.EntityManager em) { em.createQuery("from AppUser a where a.id = ?1"); }
+    @Query("select a.name from AppUser a union all select a.name from AppUser a") Object goodUnion();
+    @Query("select a.name from AppUser a union select b.nmae from AppUser b") Object badUnionProperty();
+    @Query("select a.name from AppUser a union select a.name from AppUser b") Object badUnionScope();
+    @Query("select a.name from AppUser a where a.name in (select b.name from AppUser b union select c.name from AppUser c where c.id = a.id)") Object correlatedUnion();
+    @Query("select a from AppUser a where a.name is not distinct from 'x'") Object distinctFrom();
+    @Query("select extract(year from x.joined) from Account x") Object extractYear();
+    @Query("select extract(year from x.jioned) from Account x") Object badExtractPath();
+    @Query("select a from AppUser a where a.enabled is distinct from true") Object distinctFromBoolean();
+    @Query("select a from AppUser a where a.name = :#{#filter['}']} and a.id = :id") Object expression(String filter, long id);
+    @Query("select a from AppUser a where a.name = :#{#filter} and a.id = :missing") Object expressionBadParam(String filter);
+    @Query("select a from AppUser a where a.name = '#{untouched}' and a.id = :missing") Object quotedBadParam();
+    @Query("select a from AppUser a where a.name = ?#{[0]} and a.id = ?2") Object positionalExpression(String filter, long id);
+    @Query("select x from #{#entityName} x where x.id = :missing") Object templatedBadParam(long id);
+    @Query("select a from AppUser a where a.role = app.Role.ADMIN") Object qualifiedEnum();
+    @Query("select X.name from AppUser a") Object badUppercaseAlias();
+    @Query("select a from AppUser a where a.role = app.Role.ADMNI") Object badQualifiedEnum();
+    @Query("select a.name label from AppUser a order by label") Object implicitResult();
+    @Query("select upper(a.name) label from AppUser a order by label") Object implicitFunctionResult();
+    @Query("select a.name label from AppUser a where label = 'x' order by label") Object badResultScope();
+    @Query("select a from AppUser a where a.name like :id%") Object likeSuffix(long id);
+    @Query("select a from AppUser a where a.name like %:id%") Object likeBoth(long id);
+    @Query("select a from AppUser a where a.id like :id%") Object badLikeLeft(long id);
+}
+enum Role { ADMIN, USER }
+interface AppUsers extends org.springframework.data.repository.Repository<AppUser, Long> {
+    @Query("select a.name from #{#entityName} a") Object templatedProperty();
+    @Query("select a.nmae from #{#entityName} a") Object badTemplatedProperty();
+    @Query("select a from AppUser a where a.role not in (ADMIN, USER)") Object enumIn();
+    @Query("select a from AppUser a where a.role in (ADMIN, USRE)") Object badEnumIn();
+    @Query("select case a.role when ADMIN then 1 when USER then 2 else 0 end from AppUser a") Object enumCase();
+    @Query("select a from AppUser a where a.name like %:#{#prefix}%") Object likeExpression(String prefix);
+}
+@jakarta.persistence.Entity class Profile {
+    String storage;
+    @jakarta.persistence.Id public long getId() { return 0; }
+    public String getDisplayName() { return storage; }
+    @jakarta.persistence.Transient public String getHidden() { return storage; }
+}
+@jakarta.persistence.Entity class Account {
+    @jakarta.persistence.Id long id;
+    String storage;
+    java.time.LocalDate joined;
+    public String getDisplayName() { return storage; }
+}
+"##;
+    let project = TempProject::new(&[
+        ("src/app/Main.java", MAIN),
+        ("src/app/Greeter.java", GREETER),
+        ("src/app/Queries.java", main),
+        ("src/jakarta/persistence/Entity.java", "package jakarta.persistence; public @interface Entity { String name() default \"\"; }"),
+        ("src/jakarta/persistence/Id.java", "package jakarta.persistence; public @interface Id {}"),
+        ("src/jakarta/persistence/Transient.java", "package jakarta.persistence; public @interface Transient {}"),
+        ("src/jakarta/persistence/EntityManager.java", "package jakarta.persistence; public interface EntityManager { Object createQuery(String query); }"),
+        ("src/org/springframework/data/jpa/repository/Query.java", "package org.springframework.data.jpa.repository; public @interface Query { String value(); String countQuery() default \"\"; }"),
+        ("src/org/springframework/data/repository/query/Param.java", "package org.springframework.data.repository.query; public @interface Param { String value(); }"),
+        ("src/org/springframework/data/repository/Repository.java", "package org.springframework.data.repository; public interface Repository<T, ID> {}"),
+    ]);
+    let mut client = Client::start(&project.root, json!({"textDocument": {"diagnostic": {}}}));
+    client.open(&project.url("src/app/Main.java"), MAIN);
+    let url = project.url("src/app/Queries.java");
+    client.open(&url, main);
+    wait_until_loaded(&mut client, &project);
+    let report = client.request_raw(
+        "textDocument/diagnostic",
+        json!({"textDocument": {"uri": url}}),
+    );
+    let mut lines = report["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|diagnostic| {
+            diagnostic["message"]
+                .as_str()
+                .is_some_and(|message| message.starts_with("JPQL:"))
+        })
+        .map(|diagnostic| diagnostic["range"]["start"]["line"].as_u64().unwrap())
+        .collect::<Vec<_>>();
+    lines.sort_unstable();
+    assert_eq!(
+        lines,
+        [
+            5, 6, 7, 8, 9, 10, 11, 18, 19, 20, 22, 23, 24, 25, 26, 30, 32, 34, 35, 38, 39, 40, 42,
+            45, 46, 50, 53, 54, 56, 58, 59, 62, 65, 70, 72
+        ],
+        "{report}"
+    );
+    assert!(
+        report["items"].as_array().unwrap().iter().any(|item| {
+            item["range"]["start"] == position_of(main, "c from AppUser", 0, 0)
+                && item["message"]
+                    .as_str()
+                    .is_some_and(|message| message.contains("`c`"))
+        }),
+        "{report}"
+    );
+}
+
+#[test]
+fn jpql_syntax_diagnostics_understand_query_sources() {
+    let main = r#"package app;
+import org.springframework.data.jpa.repository.Query;
+class Main {
+    static final String BROKEN = "select x from Item x where x.id =";
+    @Query("select x fro Item x") Object typo() { return null; }
+    @Query("select x from Item x " + "where (x.id = :id") Object unclosed(long id) { return null; }
+    @Query(BROKEN) Object constant() { return null; }
+    @Query("select x from Item x where x.id = and x.active = true") Object operand() { return null; }
+    @Query("select x from Item x where x.name = 'unterminated") Object quote() { return null; }
+    @Query("""
+        select from Item x
+        """) Object projection() { return null; }
+    @Query("select x from Item x where exists (select y from Item y where y.name = 'it''s fine') order by x.id")
+    Object subquery() { return null; }
+    @Query("select x from #{#entityName} x where x.id in :ids") Object template(java.util.List<Long> ids) { return null; }
+    @Query("update Item x set x.name = :name where x.id = :id") Object update(String name, long id) { return null; }
+    @Query(value = "select x from", nativeQuery = true) Object nativeSql() { return null; }
+    void run(jakarta.persistence.EntityManager em) { em.createQuery("delete from"); }
+    String unrelated = "select from";
+    @Query("select x.group from Item x where x.order = :order") Object keywordIdentifiers(int order) { return null; }
+    static final boolean NATIVE = true;
+    @Query(value = "select x from", nativeQuery = NATIVE) Object nativeFlag() { return null; }
+    @Query("select x where x.active = true from Item x") Object misplacedFrom() { return null; }
+    @Query("select x from Item x where exists (select y from Item y where)") Object nestedWhere() { return null; }
+    @Query("select x from Item x where coalesce(x.name,) = 'x'") Object trailingArgument() { return null; }
+    @Query("select case when x.active then 'yes' else 'no' from Item x") Object unclosedCase() { return null; }
+    @Query("select x, from Item x") Object trailingProjection() { return null; }
+    @Query("select x from Item x where x.id in ()") Object emptyIn() { return null; }
+    @Query("select 1") Object scalarSelect() { return null; }
+    @Query("delete Item x where x.active = true") Object implicitDeleteFrom() { return null; }
+    @Query("select x from Item x where length(x.name) between 1 5") Object missingBetweenAnd() { return null; }
+    @Query("select x from Item x where x.name in ('a' 'b')") Object missingListComma() { return null; }
+    @Query("select x from Item x order by x.name where x.active") Object wrongClauseOrder() { return null; }
+    @Query("select x from Item x where x.name = \"quoted\" and x.id =") Object escapedQuoteBeforeError() { return null; }
+    void spaced(jakarta.persistence.EntityManager em) {
+        em.createQuery("select x from Item x where x.name = : name");
+        em.createQuery("select x from Item x where x.id = ? 1");
+    }
+}
+"#;
+    let project = TempProject::new(&[
+        ("src/app/Main.java", main),
+        ("src/org/springframework/data/jpa/repository/Query.java", "package org.springframework.data.jpa.repository; public @interface Query { String value(); boolean nativeQuery() default false; }"),
+        ("src/jakarta/persistence/EntityManager.java", "package jakarta.persistence; public interface EntityManager { Object createQuery(String query); }"),
+    ]);
+    let mut client = Client::start(&project.root, json!({"textDocument": {"diagnostic": {}}}));
+    let url = project.url("src/app/Main.java");
+    client.open(&url, main);
+    wait_until_loaded(&mut client, &project);
+    let report = client.request_raw(
+        "textDocument/diagnostic",
+        json!({"textDocument": {"uri": url}}),
+    );
+    let mut lines = report["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|diagnostic| {
+            diagnostic["message"]
+                .as_str()
+                .is_some_and(|message| message.starts_with("JPQL:"))
+        })
+        .map(|diagnostic| diagnostic["range"]["start"]["line"].as_u64().unwrap())
+        .collect::<Vec<_>>();
+    lines.sort_unstable();
+    assert_eq!(
+        lines,
+        [4, 5, 6, 7, 8, 10, 17, 22, 23, 24, 25, 26, 30, 31, 32, 33],
+        "{report}"
+    );
+    assert!(
+        report["items"].as_array().unwrap().iter().any(|item| {
+            item["range"]["start"] == position_of(main, ":id\") Object unclosed", 0, 3)
+                && item["message"]
+                    .as_str()
+                    .is_some_and(|message| message.starts_with("JPQL:"))
+        }),
+        "{report}"
+    );
+    assert!(
+        report["items"].as_array().unwrap().iter().any(|item| {
+            item["range"]["start"] == position_of(main, "=\") Object escapedQuoteBeforeError", 0, 1)
+                && item["message"]
+                    .as_str()
+                    .is_some_and(|message| message.starts_with("JPQL:"))
+        }),
+        "{report}"
+    );
+}
+
+#[test]
+fn spring_spel_reports_syntax_errors_in_templates() {
+    let main = r##"package app;
+import org.springframework.beans.factory.annotation.Value;
+class Main {
+    @Value("literal text ${unparsed} #{1 + }") String invalid;
+    @Value("#{({'one', 'two'}.?[#this.length() > 1].![#this.toUpperCase()])[0] ?: 'none'}") String valid;
+}
+"##;
+    let project = TempProject::new(&[
+        ("src/app/Main.java", main),
+        (
+            "src/org/springframework/beans/factory/annotation/Value.java",
+            "package org.springframework.beans.factory.annotation; public @interface Value { String value(); }",
+        ),
+    ]);
+    let mut client = Client::start(&project.root, json!({"textDocument": {"diagnostic": {}}}));
+    let url = project.url("src/app/Main.java");
+    client.open(&url, main);
+    wait_until_loaded(&mut client, &project);
+    let report = client.request_raw(
+        "textDocument/diagnostic",
+        json!({"textDocument": {"uri": url}}),
+    );
+    let spel = report["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|diagnostic| {
+            diagnostic["message"]
+                .as_str()
+                .is_some_and(|message| message.starts_with("SpEL:"))
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(spel.len(), 1, "{report}");
+    assert_eq!(spel[0]["range"]["start"], position_of(main, "1 + }", 0, 4));
+}
+
+#[test]
+fn spring_cache_spel_uses_the_method_and_operation_context() {
+    let main = r##"package app;
+import org.springframework.cache.annotation.*;
+class Item { public String getName() { return null; } }
+class Main {
+    @Cacheable(cacheNames = "items +", key = "#item.na", unless = "#result.name == null") Item find(Item item) { return item; }
+    @Cacheable(key = "#result.name") Item premature(Item item) { return item; }
+    @Caching(put = {@CachePut(key = "#result.na")}, evict = {@CacheEvict(key = "#a0.na")})
+    java.util.Optional<Item> update(Item item) { return null; }
+    @CacheEvict(beforeInvocation = true, key = "#result.name") Item early(Item item) { return item; }
+    @CacheEvict(key = "#result.name") Item late(Item item) { return item; }
+    @Cacheable(key = "#root.methodNa") Item root() { return null; }
+    @Cacheable(condition = "1 + ") Item broken() { return null; }
+    @Cacheable(key = "") Item empty() { return null; }
+    @Cacheable(key = "methodNa") Item implicitRoot() { return null; }
+    @Cacheable(condition = "  ") Item blank() { return null; }
+    @Cacheable(key = "#result.na") Item namedResult(Item result) { return result; }
+}
+"##;
+    let project = TempProject::new(&[
+        ("src/app/Main.java", main),
+        ("src/org/springframework/cache/annotation/Cacheable.java", "package org.springframework.cache.annotation; public @interface Cacheable { String[] cacheNames() default {}; String key() default \"\"; String condition() default \"\"; String unless() default \"\"; }"),
+        ("src/org/springframework/cache/annotation/CachePut.java", "package org.springframework.cache.annotation; public @interface CachePut { String key(); }"),
+        ("src/org/springframework/cache/annotation/CacheEvict.java", "package org.springframework.cache.annotation; public @interface CacheEvict { String key(); boolean beforeInvocation() default false; }"),
+        ("src/org/springframework/cache/annotation/Caching.java", "package org.springframework.cache.annotation; public @interface Caching { CachePut[] put(); CacheEvict[] evict(); }"),
+        ("src/org/springframework/cache/interceptor/CacheExpressionRootObject.java", "package org.springframework.cache.interceptor; class CacheExpressionRootObject { public String getMethodName() { return null; } }"),
+    ]);
+    let mut client = Client::start(&project.root, json!({"textDocument": {"diagnostic": {}}}));
+    let url = project.url("src/app/Main.java");
+    client.open(&url, main);
+    wait_until_loaded(&mut client, &project);
+    for (needle, delta, label) in [
+        ("#item.na", 8, "name"),
+        ("#result.na\")}", 10, "name"),
+        ("#a0.na", 6, "name"),
+        ("#root.methodNa", 14, "methodName"),
+        ("\"methodNa", 9, "methodName"),
+        ("#result.na\") Item namedResult", 10, "name"),
+    ] {
+        let completion = client.request_raw(
+            "textDocument/completion",
+            json!({"textDocument":{"uri":url}, "position":position_of(main, needle, 0, delta)}),
+        );
+        assert!(
+            completion["items"]
+                .as_array()
+                .is_some_and(|items| items.iter().any(|item| item["label"] == label)),
+            "{needle}: {completion}"
+        );
+    }
+    let hover = client.request_raw(
+        "textDocument/hover",
+        json!({"textDocument":{"uri":url}, "position":position_of(main, "#result.name ==", 0, 9)}),
+    );
+    assert!(hover.to_string().contains("getName"), "{hover}");
+    let definition = client.request_raw(
+        "textDocument/definition",
+        json!({"textDocument":{"uri":url}, "position":position_of(main, "#result.name ==", 0, 9)}),
+    );
+    assert!(definition.to_string().contains("Main.java"), "{definition}");
+    let report = client.request_raw(
+        "textDocument/diagnostic",
+        json!({"textDocument":{"uri":url}}),
+    );
+    let lines = report["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|item| {
+            item["message"]
+                .as_str()
+                .is_some_and(|message| message.starts_with("SpEL:"))
+        })
+        .map(|item| item["range"]["start"]["line"].as_u64().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(lines, [5, 8, 11], "{report}");
+}
+
+#[test]
+fn spring_web_and_core_spel_annotations_use_framework_contexts() {
+    let main = format!(
+        r##"{MAIN}
+class Consumer {{
+    @org.springframework.context.event.EventListener(condition = "#payload.naOld != null and event.name != null and #root.args[0] == #a0")
+    void listen(Item payload) {{}}
+    @org.springframework.context.event.EventListener(classes = Item.class, condition = "event.naOld != null")
+    void typed(Item payload) {{}}
+    @org.springframework.transaction.event.TransactionalEventListener(condition = "#payload.naOld != null")
+    void transactional(Item payload) {{}}
+    @org.springframework.web.bind.annotation.GetMapping(path = "/api/#{{@orderService.tiOld}}")
+    String mapped() {{ return null; }}
+    @org.springframework.web.bind.annotation.PostMapping("/orders/#{{@orderService.up}}")
+    String posted() {{ return null; }}
+    @org.springframework.web.bind.annotation.RequestMapping(name = "1 + ")
+    String excluded() {{ return null; }}
+    @org.springframework.web.bind.annotation.GetMapping("/plainPath")
+    String plain() {{ return null; }}
+    @org.springframework.web.bind.annotation.RequestParam(defaultValue = "#{{@orderService.defaultItem.naOld}}")
+    String param() {{ return null; }}
+    @org.springframework.web.bind.annotation.RequestHeader(defaultValue = "#{{1 + }}")
+    String header() {{ return null; }}
+    @org.springframework.web.bind.annotation.CookieValue(defaultValue = "#{{@orderService")
+    String cookie() {{ return null; }}
+    @org.springframework.web.bind.annotation.CrossOrigin(origins = "#{{@orderService.titleField}}")
+    String cors() {{ return null; }}
+    @org.springframework.scheduling.annotation.Scheduled(cron = "#{{@orderService.update('x').isEmp}}")
+    void scheduled() {{}}
+    @org.springframework.resilience.annotation.Retryable(timeoutString = "#{{T(java.lang.Strin)}}")
+    Item retried() {{ return null; }}
+    @jakarta.annotation.Resource(name = "#{{@orderService.updat}}")
+    String injected;
+}}
+class BaseService {{ public String getTitle() {{ return ""; }} }}
+@Service class OrderService extends BaseService {{
+    public String titleField;
+    public String update(String name) {{ return name; }}
+    public Item getDefaultItem() {{ return null; }}
+}}
+class Item {{
+    public String getName() {{ return ""; }}
+    public Location location;
+}}
+class Location {{ public String city; }}
+@interface Service {{ String value() default ""; }}
+"##
+    );
+    let project = TempProject::new(&[
+        ("java-analyzer.toml", MANUAL_CONFIG),
+        ("src/app/Greeter.java", GREETER),
+        ("src/app/Main.java", &main),
+        ("src/org/springframework/context/event/EventListener.java", "package org.springframework.context.event; public @interface EventListener { String condition() default \"\"; Class[] classes() default {}; Class[] value() default {}; }"),
+        ("src/org/springframework/context/event/EventExpressionRootObject.java", "package org.springframework.context.event; public class EventExpressionRootObject { public org.springframework.context.ApplicationEvent event; public Object[] args; }"),
+        ("src/org/springframework/context/ApplicationEvent.java", "package org.springframework.context; public class ApplicationEvent { public Object getSource() { return null; } }"),
+        ("src/org/springframework/transaction/event/TransactionalEventListener.java", "package org.springframework.transaction.event; public @interface TransactionalEventListener { String condition() default \"\"; }"),
+        ("src/org/springframework/web/bind/annotation/RequestMapping.java", "package org.springframework.web.bind.annotation; public @interface RequestMapping { String[] value() default {}; String[] path() default {}; String name() default \"\"; String[] params() default {}; }"),
+        ("src/org/springframework/web/bind/annotation/GetMapping.java", "package org.springframework.web.bind.annotation; public @interface GetMapping { String[] value() default {}; String[] path() default {}; }"),
+        ("src/org/springframework/web/bind/annotation/PostMapping.java", "package org.springframework.web.bind.annotation; public @interface PostMapping { String[] value() default {}; String[] path() default {}; }"),
+        ("src/org/springframework/web/bind/annotation/RequestParam.java", "package org.springframework.web.bind.annotation; public @interface RequestParam { String defaultValue() default \"\"; }"),
+        ("src/org/springframework/web/bind/annotation/RequestHeader.java", "package org.springframework.web.bind.annotation; public @interface RequestHeader { String defaultValue() default \"\"; }"),
+        ("src/org/springframework/web/bind/annotation/CookieValue.java", "package org.springframework.web.bind.annotation; public @interface CookieValue { String defaultValue() default \"\"; }"),
+        ("src/org/springframework/web/bind/annotation/CrossOrigin.java", "package org.springframework.web.bind.annotation; public @interface CrossOrigin { String[] origins() default {}; }"),
+        ("src/org/springframework/scheduling/annotation/Scheduled.java", "package org.springframework.scheduling.annotation; public @interface Scheduled { String cron() default \"\"; String zone() default \"\"; String fixedDelayString() default \"\"; String fixedRateString() default \"\"; String initialDelayString() default \"\"; }"),
+        ("src/org/springframework/resilience/annotation/Retryable.java", "package org.springframework.resilience.annotation; public @interface Retryable { String timeoutString() default \"\"; String maxRetriesString() default \"\"; }"),
+        ("src/jakarta/annotation/Resource.java", "package jakarta.annotation; public @interface Resource { String name() default \"\"; }"),
+    ]);
+    let mut client = Client::start(&project.root, json!({"textDocument": {"diagnostic": {}}}));
+    let url = project.url("src/app/Main.java");
+    client.open(&url, &main);
+    wait_until_loaded(&mut client, &project);
+    let full = client.request_raw(
+        "textDocument/semanticTokens/full",
+        json!({"textDocument": {"uri": url}}),
+    );
+    let tokens = decode_semantic_token_types(&main, &full["data"]);
+    for expected in [
+        ("#payload", "variable"),
+        ("event", "property"),
+        ("args", "property"),
+        ("#root", "variable"),
+        ("#a0", "variable"),
+        ("@orderService", "property"),
+        ("tiOld", "property"),
+        ("defaultItem", "property"),
+        ("update", "method"),
+        ("updat", "property"),
+        ("'x'", "string"),
+        ("java.lang.Strin", "class"),
+        ("==", "operator"),
+        ("!=", "operator"),
+        ("and", "operator"),
+    ] {
+        assert!(
+            tokens.contains(&expected),
+            "missing {expected:?}: {tokens:?}"
+        );
+    }
+    assert!(!tokens.iter().any(|(text, _)| *text == "plainPath"));
+    let range = client.request_raw("textDocument/semanticTokens/range", json!({
+        "textDocument": {"uri": url},
+        "range": {"start": position_of(&main, "#{@orderService.tiOld", 0, 0), "end": position_of(&main, "#{@orderService.tiOld", 0, 21)}
+    }));
+    assert_eq!(
+        decode_semantic_token_types(&main, &range["data"]),
+        [("@orderService", "property"), ("tiOld", "property")]
+    );
+    for (needle, delta, label) in [
+        ("#payload.naOld", 11, "name"),
+        ("#a0", 2, "a0"),
+        ("event.naOld", 2, "event"),
+        ("event.naOld", 8, "name"),
+        ("#{@orderService.tiOld", 18, "titleField"),
+        ("#{@orderService.defaultItem.naOld", 30, "name"),
+        ("update('x').isEmp", 15, "isEmpty"),
+        ("#{@orderService.updat", 21, "update"),
+        ("#{@orderService.titleField", 24, "titleField"),
+        ("T(java.lang.Strin)", 17, "java.lang.String"),
+    ] {
+        let completion = client.request_raw(
+            "textDocument/completion",
+            json!({"textDocument": {"uri": url}, "position": position_of(&main, needle, 0, delta)}),
+        );
+        assert!(
+            completion["items"]
+                .as_array()
+                .is_some_and(|items| items.iter().any(|item| item["label"] == label)),
+            "{needle}: {completion}"
+        );
+    }
+    let hover = client.request_raw(
+        "textDocument/hover",
+        json!({"textDocument": {"uri": url}, "position": position_of(&main, "event.name", 0, 8)}),
+    );
+    assert!(hover.to_string().contains("getName"), "{hover}");
+    let template_hover = client.request_raw(
+        "textDocument/hover",
+        json!({"textDocument": {"uri": url}, "position": position_of(&main, "#{@orderService.titleField", 0, 20)}),
+    );
+    assert!(
+        template_hover.to_string().contains("titleField"),
+        "{template_hover}"
+    );
+    let root_hover = client.request_raw(
+        "textDocument/hover",
+        json!({"textDocument": {"uri": url}, "position": position_of(&main, "#root.args", 0, 3)}),
+    );
+    assert!(
+        root_hover.to_string().contains("EventExpressionRootObject"),
+        "{root_hover}"
+    );
+    let definition = client.request_raw(
+        "textDocument/definition",
+        json!({"textDocument": {"uri": url}, "position": position_of(&main, "event.name", 0, 9)}),
+    );
+    assert!(definition.to_string().contains("Main.java"), "{definition}");
+    let report = client.request_raw(
+        "textDocument/diagnostic",
+        json!({"textDocument": {"uri": url}}),
+    );
+    let spel = report["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|item| {
+            item["message"]
+                .as_str()
+                .is_some_and(|message| message.starts_with("SpEL:"))
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(spel.len(), 2, "{report}");
+    assert_eq!(spel[0]["range"]["start"], position_of(&main, "1 + }", 0, 4));
+    assert_eq!(
+        spel[1]["range"]["start"],
+        position_of(&main, "orderService\")", 0, 12)
+    );
+}
+
+#[test]
+fn spring_boot_test_and_security_param_spel_contexts() {
+    let main = format!(
+        r##"{MAIN}
+class Conditions {{
+    @org.springframework.boot.autoconfigure.condition.ConditionalOnExpression("#{{@orderService.isActive() and true}}")
+    String templated() {{ return null; }}
+    @org.springframework.boot.autoconfigure.condition.ConditionalOnExpression("1 + ")
+    String bare() {{ return null; }}
+    @org.springframework.boot.autoconfigure.condition.ConditionalOnExpression("${{zzzplaceholder}}")
+    String opaque() {{ return null; }}
+    @org.springframework.test.context.junit.jupiter.EnabledIf("#{{@orderService.isActi}}")
+    void enabled() {{}}
+    @org.springframework.test.context.junit.jupiter.DisabledIf(expression = "#{{1 + }}")
+    void disabled() {{}}
+    void handler(@org.springframework.security.core.annotation.AuthenticationPrincipal(expression = "@orderService.isActi()") Object user) {{}}
+    void context(@org.springframework.security.core.annotation.CurrentSecurityContext(expression = "authentication.name != null") Object ctx) {{}}
+}}
+class BaseService {{ public String getTitle() {{ return ""; }} }}
+@Service class OrderService extends BaseService {{
+    public boolean isActive() {{ return true; }}
+}}
+@interface Service {{ String value() default ""; }}
+"##
+    );
+    let project = TempProject::new(&[
+        ("java-analyzer.toml", MANUAL_CONFIG),
+        ("src/app/Greeter.java", GREETER),
+        ("src/app/Main.java", &main),
+        ("src/org/springframework/boot/autoconfigure/condition/ConditionalOnExpression.java", "package org.springframework.boot.autoconfigure.condition; public @interface ConditionalOnExpression { String value() default \"true\"; }"),
+        ("src/org/springframework/test/context/junit/jupiter/EnabledIf.java", "package org.springframework.test.context.junit.jupiter; public @interface EnabledIf { String value() default \"\"; String expression() default \"\"; }"),
+        ("src/org/springframework/test/context/junit/jupiter/DisabledIf.java", "package org.springframework.test.context.junit.jupiter; public @interface DisabledIf { String value() default \"\"; String expression() default \"\"; }"),
+        ("src/org/springframework/security/core/annotation/AuthenticationPrincipal.java", "package org.springframework.security.core.annotation; public @interface AuthenticationPrincipal { String expression() default \"\"; }"),
+        ("src/org/springframework/security/core/annotation/CurrentSecurityContext.java", "package org.springframework.security.core.annotation; public @interface CurrentSecurityContext { String expression() default \"\"; }"),
+        ("src/org/springframework/security/core/context/SecurityContext.java", "package org.springframework.security.core.context; public interface SecurityContext { org.springframework.security.core.Authentication getAuthentication(); }"),
+        ("src/org/springframework/security/core/Authentication.java", "package org.springframework.security.core; public interface Authentication { String getName(); }"),
+    ]);
+    let mut client = Client::start(&project.root, json!({"textDocument": {"diagnostic": {}}}));
+    let url = project.url("src/app/Main.java");
+    client.open(&url, &main);
+    wait_until_loaded(&mut client, &project);
+    let full = client.request_raw(
+        "textDocument/semanticTokens/full",
+        json!({"textDocument": {"uri": url}}),
+    );
+    let tokens = decode_semantic_token_types(&main, &full["data"]);
+    for expected in [
+        ("@orderService", "property"),
+        ("isActive", "method"),
+        ("isActi", "property"),
+        ("isActi", "method"),
+        ("and", "operator"),
+        ("true", "keyword"),
+        ("authentication", "property"),
+        ("!=", "operator"),
+        ("null", "keyword"),
+    ] {
+        assert!(
+            tokens.contains(&expected),
+            "missing {expected:?}: {tokens:?}"
+        );
+    }
+    assert!(!tokens.iter().any(|(text, _)| *text == "zzzplaceholder"));
+    let range = client.request_raw("textDocument/semanticTokens/range", json!({
+        "textDocument": {"uri": url},
+        "range": {"start": position_of(&main, "#{@orderService.isActive", 0, 0), "end": position_of(&main, "#{@orderService.isActive", 0, 24)}
+    }));
+    assert_eq!(
+        decode_semantic_token_types(&main, &range["data"]),
+        [("@orderService", "property"), ("isActive", "method")]
+    );
+    for (needle, delta, label) in [
+        ("#{@orderService.isActi", 22, "isActive"),
+        ("expression = \"@orderService.isActi", 34, "isActive"),
+        ("authentication.name", 16, "name"),
+    ] {
+        let completion = client.request_raw(
+            "textDocument/completion",
+            json!({"textDocument": {"uri": url}, "position": position_of(&main, needle, 0, delta)}),
+        );
+        assert!(
+            completion["items"]
+                .as_array()
+                .is_some_and(|items| items.iter().any(|item| item["label"] == label)),
+            "{needle}: {completion}"
+        );
+    }
+    let hover = client.request_raw(
+        "textDocument/hover",
+        json!({"textDocument": {"uri": url}, "position": position_of(&main, "authentication.name", 0, 17)}),
+    );
+    assert!(hover.to_string().contains("getName"), "{hover}");
+    let definition = client.request_raw(
+        "textDocument/definition",
+        json!({"textDocument": {"uri": url}, "position": position_of(&main, "authentication.name", 0, 17)}),
+    );
+    assert!(
+        definition.to_string().contains("Authentication.java"),
+        "{definition}"
+    );
+    let report = client.request_raw(
+        "textDocument/diagnostic",
+        json!({"textDocument": {"uri": url}}),
+    );
+    let spel = report["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|item| {
+            item["message"]
+                .as_str()
+                .is_some_and(|message| message.starts_with("SpEL:"))
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(spel.len(), 2, "{report}");
+    assert_eq!(
+        spel[0]["range"]["start"],
+        position_of(&main, "\"1 + \")", 0, 5)
+    );
+    assert_eq!(spel[1]["range"]["start"], position_of(&main, "1 + }", 0, 4));
+}
+
+#[test]
+fn spring_value_completes_spel_beans_and_members() {
+    let main = format!(
+        r##"{MAIN}
+class Consumer {{
+    @org.springframework.beans.factory.annotation.Value(value = "#{{@ordOld.name}}") String named;
+    @org.springframework.beans.factory.annotation.Value("#{{@}}") String empty;
+    @org.springframework.beans.factory.annotation.Value("${{@ord}}") String placeholder;
+    @org.springframework.beans.factory.annotation.Value("#{{'@quoted'}}") String quoted;
+    @org.springframework.beans.factory.annotation.Value("#{{1}} @outside") String outside;
+    @org.springframework.beans.factory.annotation.Value("#{{@fact}}") String factory;
+    @org.springframework.beans.factory.annotation.Value("#{{@'legacy.ord'}}") String quotedAlias;
+    @org.springframework.beans.factory.annotation.Value("#{{@'legacy.order'.ti}}") String quotedAliasMember;
+    @org.springframework.beans.factory.annotation.Value("#{{@orderService.tiOld}}") String member;
+    @org.springframework.beans.factory.annotation.Value("#{{@factoryOrder.up('x')}}") String call;
+    @org.springframework.beans.factory.annotation.Value("#{{@orderFactoryAlias.up}}") String alias;
+    @org.springframework.beans.factory.annotation.Value("#{{@orderService.up}}") String method;
+    @org.springframework.beans.factory.annotation.Value("#{{@orderService?.act}}") String safe;
+    @org.springframework.beans.factory.annotation.Value("#{{@orderService.sec}}") String privateMember;
+    @org.springframework.beans.factory.annotation.Value("#{{@orderService.glo}}") String staticMember;
+    @org.springframework.beans.factory.annotation.Value("#{{@missing.ti}}") String missing;
+    @org.springframework.beans.factory.annotation.Value("#{{@orderService.defaultItem.naOld}}") String chained;
+    @org.springframework.beans.factory.annotation.Value("#{{@factoryOrder?.defaultItem.location?.ci}}") String safeChain;
+    @org.springframework.beans.factory.annotation.Value("#{{@orderService.getDefaultItem().na}}") String callChain;
+    @org.springframework.beans.factory.annotation.Value("#{{@orderService.hiddenItem.na}}") String hiddenChain;
+    @org.springframework.beans.factory.annotation.Value("#{{@orderService.items[0].na}}") String indexed;
+    @org.springframework.beans.factory.annotation.Value("#{{@orderService.byName['a]b']?.na}}") String mapped;
+    @org.springframework.beans.factory.annotation.Value("#{{@orderService.array?.[0].na}}") String arrayIndexed;
+    @org.springframework.beans.factory.annotation.Value("#{{@orderService.find('a,b').na}}") String called;
+    @org.springframework.beans.factory.annotation.Value("#{{T(Math).PI}}") String staticField;
+    @org.springframework.beans.factory.annotation.Value("#{{T(java.lang.Strin)}}") String typeName;
+    @org.springframework.beans.factory.annotation.Value("#{{true an}}") String operator;
+    @org.springframework.beans.factory.annotation.Value("#{{true and fal}}") String operand;
+    @org.springframework.beans.factory.annotation.Value("#{{(@orderService.items.?[#this.na != null].![#this])[0].na}}") String projected;
+    @org.springframework.beans.factory.annotation.Value("#{{@orderService.find('a' + 'b').na}}") String computedArgument;
+    @org.springframework.beans.factory.annotation.Value("#{{new java.lang.String('x').isEmp}}") String constructor;
+    @org.springframework.security.access.prepost.PreAuthorize("hasRo")
+    void authorize() {{}}
+    @org.springframework.security.access.prepost.PreAuthorize("#it.na")
+    void secured(Item it) {{}}
+    @org.springframework.security.access.prepost.PostAuthorize("returnObject.na")
+    Item result() {{ return null; }}
+    @org.springframework.security.access.prepost.PreFilter(value = "filterObject.na", filterTarget = "items")
+    void preFilter(java.util.List<Location> locations, java.util.List<Item> items) {{}}
+    @org.springframework.security.access.prepost.PostFilter("filterObject.ci")
+    java.util.List<Location> postFilter() {{ return null; }}
+    @Value("#{{@ord}}") String unrelated;
+    @Bean(name = {{"factoryOrder", "orderFactoryAlias"}}) OrderService create() {{ return null; }}
+}}
+@interface Value {{ String value(); }}
+class BaseService {{ public String getTitle() {{ return ""; }} }}
+@Service("legacy.order") class LegacyOrder extends BaseService {{}}
+@Service class OrderService extends BaseService {{
+    public String titleField;
+    public boolean isActive() {{ return true; }}
+    public String update(String name) {{ return name; }}
+    public Item getDefaultItem() {{ return null; }}
+    public java.util.List<Item> items;
+    public java.util.Map<String, Item> byName;
+    public Item[] array;
+    public Item find(String name) {{ return null; }}
+    public Location find(int index) {{ return null; }}
+    private Item hiddenItem;
+    private String secret;
+    public static String global;
+}}
+class Item {{
+    public String getName() {{ return ""; }}
+    public Location location;
+}}
+class Location {{ public String city; }}
+@Service("orderAlias") class OrderRepository {{}}
+@Service class InventoryService {{}}
+@interface Service {{ String value() default ""; }}
+@interface Bean {{ String[] name(); }}
+"##
+    );
+    let project = TempProject::new(&[
+        ("java-analyzer.toml", MANUAL_CONFIG),
+        ("src/app/Greeter.java", GREETER),
+        ("src/app/Main.java", &main),
+        (
+            "src/org/springframework/beans/factory/annotation/Value.java",
+            "package org.springframework.beans.factory.annotation; public @interface Value { String value(); }",
+        ),
+        (
+            "src/org/springframework/security/access/prepost/PreAuthorize.java",
+            "package org.springframework.security.access.prepost; public @interface PreAuthorize { String value(); }",
+        ),
+        (
+            "src/org/springframework/security/access/prepost/PostAuthorize.java",
+            "package org.springframework.security.access.prepost; public @interface PostAuthorize { String value(); }",
+        ),
+        (
+            "src/org/springframework/security/access/prepost/PreFilter.java",
+            "package org.springframework.security.access.prepost; public @interface PreFilter { String value(); String filterTarget() default \"\"; }",
+        ),
+        (
+            "src/org/springframework/security/access/prepost/PostFilter.java",
+            "package org.springframework.security.access.prepost; public @interface PostFilter { String value(); }",
+        ),
+    ]);
+    let mut client = Client::start(
+        &project.root,
+        json!({
+            "textDocument": { "completion": { "completionItem": { "snippetSupport": true } } },
+        }),
+    );
+    let url = project.url("src/app/Main.java");
+    client.open(&url, &main);
+    wait_until_loaded(&mut client, &project);
+
+    for (needle, delta, expected) in [
+        (
+            "@ordOld.name",
+            4,
+            &["orderAlias", "orderFactoryAlias", "orderService"][..],
+        ),
+        (
+            "@}",
+            1,
+            &[
+                "factoryOrder",
+                "inventoryService",
+                "orderAlias",
+                "orderFactoryAlias",
+                "orderService",
+            ][..],
+        ),
+        ("${@ord}", 6, &[][..]),
+        ("@quoted", 4, &[][..]),
+        ("@outside", 4, &[][..]),
+        ("@fact", 5, &["factoryOrder"][..]),
+        ("legacy.ord'", 10, &["legacy.order"][..]),
+        ("legacy.order'.ti", 16, &["title"][..]),
+        (".tiOld", 3, &["title", "titleField"][..]),
+        (".up('x')", 3, &["update"][..]),
+        ("@orderFactoryAlias.up", 21, &["update"][..]),
+        ("@orderService.up", 16, &["update"][..]),
+        ("?.act", 5, &["active"][..]),
+        (".sec", 4, &[][..]),
+        (".glo", 4, &[][..]),
+        ("@missing.ti", 11, &[][..]),
+        (".naOld", 3, &["name"][..]),
+        ("?.ci", 4, &["city"][..]),
+        ("().na", 5, &["name"][..]),
+        ("hiddenItem.na", 13, &[][..]),
+        ("items[0].na", 11, &["name"][..]),
+        ("['a]b']?.na", 11, &["name"][..]),
+        ("?.[0].na", 8, &["name"][..]),
+        ("('a,b').na", 10, &["name"][..]),
+        ("T(Math).PI", 10, &["PI"][..]),
+        (
+            "T(java.lang.Strin)",
+            17,
+            &[
+                "java.lang.String",
+                "java.lang.StringBuffer",
+                "java.lang.StringBuilder",
+                "java.lang.StringIndexOutOfBoundsException",
+            ][..],
+        ),
+        ("true an", 7, &["and"][..]),
+        ("and fal", 7, &["false"][..]),
+        ("#this.na", 8, &["name"][..]),
+        ("#this])[0].na", 13, &["name"][..]),
+        ("('a' + 'b').na", 14, &["name"][..]),
+        ("('x').isEmp", 11, &["isEmpty"][..]),
+        ("hasRo", 5, &["hasRole"][..]),
+        ("#it.na", 6, &["name"][..]),
+        ("returnObject.na", 15, &["name"][..]),
+        ("filterObject.na", 15, &["name"][..]),
+        ("filterObject.ci", 15, &["city"][..]),
+        ("@Value(\"#{@ord}", 14, &[][..]),
+    ] {
+        let completion = client.request_raw(
+            "textDocument/completion",
+            json!({
+                "textDocument": { "uri": url },
+                "position": position_of(&main, needle, 0, delta),
+            }),
+        );
+        let items = completion["items"].as_array().cloned().unwrap_or_default();
+        let mut labels: Vec<_> = items
+            .iter()
+            .filter_map(|item| item["label"].as_str())
+            .collect();
+        labels.sort_unstable();
+        assert_eq!(labels, expected, "{needle}: {completion}");
+        if needle == "@ordOld.name" {
+            let bean = item(&items, "orderService");
+            assert_eq!(bean["textEdit"]["newText"], "orderService");
+            assert_eq!(
+                bean["textEdit"]["range"]["start"],
+                position_of(&main, needle, 0, 1)
+            );
+            assert_eq!(
+                bean["textEdit"]["range"]["end"],
+                position_of(&main, needle, 0, 7)
+            );
+        }
+        if needle == ".tiOld" {
+            let property = item(&items, "title");
+            assert_eq!(property["textEdit"]["newText"], "title");
+            assert_eq!(
+                property["textEdit"]["range"]["end"],
+                position_of(&main, needle, 0, 6)
+            );
+        }
+        if needle == ".naOld" {
+            let property = item(&items, "name");
+            assert_eq!(property["textEdit"]["newText"], "name");
+            assert_eq!(
+                property["textEdit"]["range"]["end"],
+                position_of(&main, needle, 0, 6)
+            );
+        }
+        if needle == ".up('x')" {
+            assert_eq!(item(&items, "update")["textEdit"]["newText"], "update");
+        }
+        if matches!(needle, "@orderFactoryAlias.up" | "@orderService.up") {
+            let method = item(&items, "update");
+            assert_eq!(method["textEdit"]["newText"], "update($0)");
+            assert_eq!(method["insertTextFormat"], 2);
+        }
+    }
+    client.shutdown();
 }
 
 #[test]
@@ -8076,6 +9820,834 @@ fn module_names_navigate_to_library_and_jdk_module_info() {
     if has_sources {
         let (path, _) = target(&definition(&mut client, "java.logging"));
         assert!(path.ends_with("java.logging/module-info.java"), "{path:?}");
+    }
+    client.shutdown();
+}
+
+#[test]
+fn aop_pointcut_expressions_get_editor_support() {
+    let aspect = r#"package app;
+
+import org.aspectj.lang.annotation.After;
+import org.aspectj.lang.annotation.AfterReturning;
+import org.aspectj.lang.annotation.Around;
+import org.aspectj.lang.annotation.Aspect;
+import org.aspectj.lang.annotation.Before;
+import org.aspectj.lang.annotation.Pointcut;
+
+@Aspect
+class AuditAspect {
+    @Pointcut("execution(* com.example.service.OrderService.place(..))")
+    void orderPlaced() {}
+
+    @Pointcut("within(com.example..*)")
+    void inExample() {}
+
+    @Pointcut("@annotation(org.example.Marker)")
+    void marked() {}
+
+    @Before("orderPlaced() && inExample()")
+    void beforeAdvice() {}
+
+    @Before("inExample(req) && args(java.lang.String)")
+    void bindingAdvice(String req) {}
+
+    @Around("execution(* com.example.service.OrderService.refresh(..))")
+    void aroundAdvice() {}
+
+    @After("bean(orderService)")
+    void afterAdvice() {}
+
+    @AfterReturning(pointcut = "inExample()", returning = "zzzReturning")
+    void afterReturning(Object result) {}
+
+    @org.springframework.web.bind.annotation.RequestMapping(name = "execution(* zzz.NotA(..)")
+    String notAPointcut() { return null; }
+
+    @Before("zzzplaceholder() || call(* *(..))")
+    void unsupportedDesignator() {}
+
+    @Before("execution(* *(")
+    void malformed() {}
+
+    @Before("exe")
+    void completeDesignator() {}
+
+    @Before("inExample() && exe")
+    void completeAfterOperator() {}
+
+    @Before("@ann")
+    void completeAtDesignator() {}
+
+    @Before("orderPl")
+    void completePointcutRef() {}
+
+    @Before("within(com.example.service.OrderServi")
+    void completeType() {}
+
+    @Before("execution(* com.example.service.OrderService.up")
+    void completeMethod() {}
+
+    @Before("bean(orderServi")
+    void completeBean() {}
+
+    @Before("orderPlaced(re")
+    void completeBinding(String req) {}
+}
+"#;
+    let project = TempProject::new(&[
+        ("java-analyzer.toml", MANUAL_CONFIG),
+        ("src/app/Greeter.java", GREETER),
+        ("src/app/Main.java", MAIN),
+        ("src/app/Aspect.java", aspect),
+        ("src/com/example/service/OrderService.java", "package com.example.service;\n@interface Service { String value() default \"\"; }\n@Service public class OrderService {\n    public void place(String item) {}\n    public void update(String item) {}\n    public void refresh(String item) {}\n}\n"),
+        ("src/org/aspectj/lang/annotation/Aspect.java", "package org.aspectj.lang.annotation; public @interface Aspect {}"),
+        ("src/org/aspectj/lang/annotation/Pointcut.java", "package org.aspectj.lang.annotation; public @interface Pointcut { String value() default \"\"; }"),
+        ("src/org/aspectj/lang/annotation/Before.java", "package org.aspectj.lang.annotation; public @interface Before { String value() default \"\"; }"),
+        ("src/org/aspectj/lang/annotation/After.java", "package org.aspectj.lang.annotation; public @interface After { String value() default \"\"; }"),
+        ("src/org/aspectj/lang/annotation/Around.java", "package org.aspectj.lang.annotation; public @interface Around { String value() default \"\"; }"),
+        ("src/org/aspectj/lang/annotation/AfterReturning.java", "package org.aspectj.lang.annotation; public @interface AfterReturning { String value() default \"\"; String pointcut() default \"\"; String returning() default \"\"; }"),
+        ("src/org/example/Marker.java", "package org.example; public @interface Marker {}"),
+        ("src/org/springframework/web/bind/annotation/RequestMapping.java", "package org.springframework.web.bind.annotation; public @interface RequestMapping { String name() default \"\"; String value() default \"\"; }"),
+    ]);
+    let mut client = Client::start(&project.root, json!({"textDocument": {"diagnostic": {}}}));
+    client.open(&project.url("src/app/Main.java"), MAIN);
+    let url = project.url("src/app/Aspect.java");
+    client.open(&url, aspect);
+    wait_until_loaded(&mut client, &project);
+    let params = |needle, delta| json!({"textDocument": {"uri": url}, "position": position_of(aspect, needle, 0, delta)});
+    let full = client.request_raw(
+        "textDocument/semanticTokens/full",
+        json!({"textDocument": {"uri": url}}),
+    );
+    let tokens = decode_semantic_token_types(aspect, &full["data"]);
+    for expected in [
+        ("execution", "keyword"),
+        ("within", "keyword"),
+        ("@annotation", "keyword"),
+        ("OrderService", "class"),
+        ("Marker", "class"),
+        ("place", "method"),
+        ("refresh", "method"),
+        ("orderPlaced", "method"),
+        ("inExample", "method"),
+        ("orderService", "property"),
+        ("req", "parameter"),
+        ("&&", "operator"),
+        ("*", "operator"),
+    ] {
+        assert!(
+            tokens.contains(&expected),
+            "missing {expected:?}: {tokens:?}"
+        );
+    }
+    // 不是 pointcut 的属性（returning）和注解（RequestMapping）不高亮
+    assert!(!tokens
+        .iter()
+        .any(|(text, _)| ["zzzReturning", "NotA"].contains(text)));
+    for (needle, delta, label) in [
+        ("(\"exe\")", 5, "execution"),
+        ("&& exe", 6, "execution"),
+        ("(\"@ann\")", 6, "@annotation"),
+        ("(\"orderPl\")", 9, "orderPlaced"),
+        (
+            "within(com.example.service.OrderServi",
+            37,
+            "com.example.service.OrderService",
+        ),
+        ("OrderService.up", 15, "update"),
+        ("bean(orderServi\"", 15, "orderService"),
+        ("orderPlaced(re", 14, "req"),
+    ] {
+        let completion = client.request_raw("textDocument/completion", params(needle, delta));
+        item(completion["items"].as_array().unwrap(), label);
+    }
+    // `@` 已输入时只补 `@` designator
+    let at_completion = client.request_raw("textDocument/completion", params("(\"@ann\")", 6));
+    assert!(
+        !at_completion["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["label"] == "annotation"),
+        "{at_completion}"
+    );
+    let designator_hover =
+        client.request_raw("textDocument/hover", params("@Pointcut(\"execution", 16));
+    assert!(
+        designator_hover.to_string().contains("join points"),
+        "{designator_hover}"
+    );
+    let type_hover = client.request_raw("textDocument/hover", params("OrderService.place", 5));
+    assert!(
+        type_hover.to_string().contains("OrderService"),
+        "{type_hover}"
+    );
+    let reference_hover =
+        client.request_raw("textDocument/hover", params("(\"orderPlaced() &&", 7));
+    assert!(
+        reference_hover.to_string().contains("orderPlaced"),
+        "{reference_hover}"
+    );
+    let method_hover = client.request_raw("textDocument/hover", params(".place(", 3));
+    assert!(method_hover.to_string().contains("place"), "{method_hover}");
+    let reference_goto =
+        client.request_raw("textDocument/definition", params("(\"orderPlaced() &&", 7));
+    assert!(
+        reference_goto.to_string().contains("Aspect.java"),
+        "{reference_goto}"
+    );
+    let type_goto = client.request_raw("textDocument/definition", params("OrderService.place", 5));
+    assert!(
+        type_goto.to_string().contains("OrderService.java"),
+        "{type_goto}"
+    );
+    let bean_goto = client.request_raw("textDocument/definition", params("bean(orderService)", 10));
+    assert!(
+        bean_goto.to_string().contains("OrderService.java"),
+        "{bean_goto}"
+    );
+    let report = client.request_raw(
+        "textDocument/diagnostic",
+        json!({"textDocument": {"uri": url}}),
+    );
+    let text = report.to_string();
+    assert!(
+        text.contains("does not support the `call` pointcut designator"),
+        "{report}"
+    );
+    assert!(text.contains("unbalanced parentheses"), "{report}");
+    // 未解析的引用不做诊断（库里的切面没有源码时看不见 @Pointcut 方法）
+    assert!(!text.contains("zzzplaceholder"), "{report}");
+    assert!(!text.contains("zzzReturning"), "{report}");
+    client.shutdown();
+}
+
+#[test]
+fn empty_pointcut_annotations_get_diagnostics() {
+    // 空/全空白/缺失的 pointcut 表达式。Spring 的 `AspectJAnnotation` 构造时
+    // 从 EXPRESSION_ATTRIBUTES 取第一个非空属性，全空抛 IllegalArgumentException，
+    // `BeanFactoryAspectJAdvisorsBuilder` 捕获后整个 aspect 被静默丢弃（只有
+    // debug 日志）——运行期证据见 preauth-before-probe/rt/：
+    // 同一 aspect 里一条 @Before("") 会连累其它合法 advice 一起失效。
+    let aspect = r#"package app;
+
+import org.aspectj.lang.annotation.AfterReturning;
+import org.aspectj.lang.annotation.Aspect;
+import org.aspectj.lang.annotation.Before;
+import org.aspectj.lang.annotation.Pointcut;
+
+@Aspect
+class BrokenAspect {
+    // 该报：空表达式，整个 aspect 被丢弃
+    @Before("")
+    void empty() {}
+
+    // 该报：全空白（Spring 只按 isEmpty 判空，匹配期才解析失败）
+    @Before("   ")
+    void blank() {}
+
+    // 该报：裸 @Before，没写表达式属性
+    @Before
+    void bare() {}
+
+    // 该报：裸 @Pointcut
+    @Pointcut
+    void barePointcut() {}
+
+    // 该报：两个表达式属性都空
+    @AfterReturning(pointcut = "", value = "", returning = "r")
+    void bothEmpty(Object r) {}
+
+    // 不该报：兄弟属性非空，Spring 回退过去
+    @AfterReturning(pointcut = "", value = "execution(* *(..))", returning = "r")
+    void rescued(Object r) {}
+
+    // 不该报：空白被更高优先级的非空属性盖住（Spring 只解析 pointcut）
+    @AfterReturning(pointcut = "execution(* *(..))", value = "   ", returning = "r")
+    void outrankedBlank(Object r) {}
+
+    // 不该报：低优先级属性里的语法错误不会到达 AspectJ
+    @AfterReturning(pointcut = "execution(* *(..))", value = "zzzgarbage(((", returning = "r")
+    void outrankedGarbage(Object r) {}
+
+    // 不该报：常量解不出原文，宁缺毋滥
+    static final String PC = "execution(* *(..))";
+
+    @Before(PC)
+    void constant() {}
+
+    // 该报：高优先级属性空白（Spring 取它做表达式，解析失败）
+    @AfterReturning(pointcut = "  ", value = "execution(* *(..))", returning = "r")
+    void winningBlank(Object r) {}
+}
+
+// 不该报：组合注解声明处的空默认值（使用点经 @AliasFor 覆盖）
+@Before("")
+@interface Composed {
+    String value() default "";
+}
+"#;
+    let project = TempProject::new(&[
+        ("java-analyzer.toml", MANUAL_CONFIG),
+        ("src/app/Greeter.java", GREETER),
+        ("src/app/Main.java", MAIN),
+        ("src/app/Aspect.java", aspect),
+        ("src/org/aspectj/lang/annotation/Aspect.java", "package org.aspectj.lang.annotation; public @interface Aspect {}"),
+        ("src/org/aspectj/lang/annotation/Pointcut.java", "package org.aspectj.lang.annotation; public @interface Pointcut { String value() default \"\"; String argNames() default \"\"; }"),
+        ("src/org/aspectj/lang/annotation/Before.java", "package org.aspectj.lang.annotation; public @interface Before { String value() default \"\"; String argNames() default \"\"; }"),
+        ("src/org/aspectj/lang/annotation/AfterReturning.java", "package org.aspectj.lang.annotation; public @interface AfterReturning { String value() default \"\"; String pointcut() default \"\"; String returning() default \"\"; String argNames() default \"\"; }"),
+    ]);
+    let mut client = Client::start(&project.root, json!({"textDocument": {"diagnostic": {}}}));
+    client.open(&project.url("src/app/Main.java"), MAIN);
+    let url = project.url("src/app/Aspect.java");
+    client.open(&url, aspect);
+    wait_until_loaded(&mut client, &project);
+    let report = client.request_raw(
+        "textDocument/diagnostic",
+        json!({"textDocument": {"uri": url}}),
+    );
+    let text = report.to_string();
+    for expected in [
+        "empty pointcut expression; Spring discards the entire aspect",
+        "blank pointcut expression; Spring cannot parse it",
+        "no pointcut expression set; Spring discards the entire aspect",
+    ] {
+        assert!(text.contains(expected), "missing {expected}: {report}");
+    }
+    // 数量核对：rescued/outranked/常量/组合注解声明处都不报
+    // empty: @Before("") 1 + bothEmpty 的两个空属性 2；blank: blank() 和
+    // winningBlank()；missing: bare() 和 barePointcut()
+    assert_eq!(
+        text.matches("empty pointcut expression").count(),
+        3,
+        "{report}"
+    );
+    assert_eq!(
+        text.matches("blank pointcut expression").count(),
+        2,
+        "{report}"
+    );
+    assert_eq!(
+        text.matches("no pointcut expression set").count(),
+        2,
+        "{report}"
+    );
+    for absent in ["zzzgarbage", "execution(* *(..))"] {
+        assert!(!text.contains(absent), "unexpected {absent}: {report}");
+    }
+    client.shutdown();
+}
+
+#[test]
+fn composed_annotations_get_editor_support() {
+    // 用户自定义组合注解：定义处的框架注解属性、使用点经 @AliasFor 映射的属性，
+    // 都按对应框架上下文处理（MergedAnnotations 的合并规则）。
+    let main = format!(
+        r##"{MAIN}
+class ReportService {{
+    @CanRead("hasRole('X') and #user.naOld != null")
+    String read(User user) {{ return null; }}
+    @CanWrite(level = "hasRole('Y')")
+    String write() {{ return null; }}
+    @CachedRead(cacheKey = "#user.naOld")
+    String cached(User user) {{ return null; }}
+    @CachedRead(key = "#user.naOld +")
+    String broken(User user) {{ return null; }}
+    @NoAlias("zzzNoAlias + ")
+    String skipped() {{ return null; }}
+}}
+class BaseService {{ public String getTitle() {{ return ""; }} }}
+@Service class OrderService extends BaseService {{
+    public String update(String name) {{ return name; }}
+}}
+@CanRead("hasRole('Z')")
+class Classified {{
+    public String secret() {{ return ""; }}
+}}
+class User {{ public String naOld; }}
+@interface Service {{ String value() default ""; }}
+"##
+    );
+    let can_read = r#"package app;
+
+import org.springframework.core.annotation.AliasFor;
+import org.springframework.security.access.prepost.PreAuthorize;
+
+@PreAuthorize("hasRole('ADMIN')")
+public @interface CanRead {
+    @AliasFor(annotation = PreAuthorize.class, attribute = "value")
+    String value() default "";
+}
+"#;
+    let mid_check = r#"package app;
+
+import org.springframework.core.annotation.AliasFor;
+import org.springframework.security.access.prepost.PreAuthorize;
+
+@PreAuthorize("hasRole('USER')")
+public @interface MidCheck {
+    @AliasFor(annotation = PreAuthorize.class)
+    String value() default "";
+}
+"#;
+    let can_write = r#"package app;
+
+import org.springframework.core.annotation.AliasFor;
+
+@MidCheck
+public @interface CanWrite {
+    @AliasFor(annotation = MidCheck.class, attribute = "value")
+    String level() default "";
+}
+"#;
+    let cached_read = r#"package app;
+
+import org.springframework.cache.annotation.Cacheable;
+import org.springframework.core.annotation.AliasFor;
+
+@Cacheable
+public @interface CachedRead {
+    @AliasFor(annotation = Cacheable.class, attribute = "key")
+    String key() default "";
+
+    @AliasFor("key")
+    String cacheKey() default "";
+}
+"#;
+    let no_alias = r#"package app;
+
+import org.springframework.security.access.prepost.PreAuthorize;
+
+@PreAuthorize("hasRole('ADMIN')")
+public @interface NoAlias {
+    String value() default "";
+}
+"#;
+    let project = TempProject::new(&[
+        ("java-analyzer.toml", MANUAL_CONFIG),
+        ("src/app/Greeter.java", GREETER),
+        ("src/app/Main.java", &main),
+        ("src/app/CanRead.java", can_read),
+        ("src/app/MidCheck.java", mid_check),
+        ("src/app/CanWrite.java", can_write),
+        ("src/app/CachedRead.java", cached_read),
+        ("src/app/NoAlias.java", no_alias),
+        ("src/org/springframework/core/annotation/AliasFor.java", "package org.springframework.core.annotation; public @interface AliasFor { Class<? extends java.lang.annotation.Annotation> annotation() default java.lang.annotation.Annotation.class; String attribute() default \"\"; String value() default \"\"; }"),
+        ("src/org/springframework/security/access/prepost/PreAuthorize.java", "package org.springframework.security.access.prepost; public @interface PreAuthorize { String value() default \"\"; }"),
+        ("src/org/springframework/cache/annotation/Cacheable.java", "package org.springframework.cache.annotation; public @interface Cacheable { String key() default \"\"; String condition() default \"\"; String unless() default \"\"; }"),
+    ]);
+    let mut client = Client::start(&project.root, json!({"textDocument": {"diagnostic": {}}}));
+    let url = project.url("src/app/Main.java");
+    client.open(&url, &main);
+    wait_until_loaded(&mut client, &project);
+
+    // 使用点：组合注解的属性按框架上下文高亮
+    let full = client.request_raw(
+        "textDocument/semanticTokens/full",
+        json!({"textDocument": {"uri": url}}),
+    );
+    let tokens = decode_semantic_token_types(&main, &full["data"]);
+    for expected in [
+        ("hasRole", "method"),
+        ("'X'", "string"),
+        ("and", "operator"),
+        ("#user", "variable"),
+        ("naOld", "property"),
+        // 类级使用点（Spring Security 5.6+ 支持）：表达式按类上下文处理
+        ("'Z'", "string"),
+    ] {
+        assert!(
+            tokens.contains(&expected),
+            "missing {expected:?}: {tokens:?}"
+        );
+    }
+    // 没有映射的属性不会被当成表达式
+    assert!(!tokens.contains(&("zzzNoAlias", "property")));
+    let report = client.request_raw(
+        "textDocument/diagnostic",
+        json!({"textDocument": {"uri": url}}),
+    );
+    let spel = report["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|item| {
+            item["message"]
+                .as_str()
+                .is_some_and(|message| message.starts_with("SpEL:"))
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(spel.len(), 1, "{report}");
+    assert!(!report.to_string().contains("zzzNoAlias"), "{report}");
+
+    // 定义处：@interface 上的框架注解属性也高亮（方法上下文缺失时按无参处理）
+    let can_read_url = project.url("src/app/CanRead.java");
+    client.open(&can_read_url, can_read);
+    let defined = client.request_raw(
+        "textDocument/semanticTokens/full",
+        json!({"textDocument": {"uri": can_read_url}}),
+    );
+    let defined_tokens = decode_semantic_token_types(can_read, &defined["data"]);
+    assert!(
+        defined_tokens.contains(&("hasRole", "method"))
+            && defined_tokens.contains(&("'ADMIN'", "string")),
+        "{defined_tokens:?}"
+    );
+
+    // 补全：安全函数 + 使用点方法的形参 + 类型引用
+    for (needle, delta, label) in [
+        ("@CanRead(\"hasRol", 16, "hasRole"),
+        ("and #user.naOld", 5, "user"),
+        ("@CanWrite(level = \"hasRol", 25, "hasRole"),
+        ("@CachedRead(cacheKey = \"#us", 25, "user"),
+    ] {
+        let completion = client.request_raw(
+            "textDocument/completion",
+            json!({"textDocument": {"uri": url}, "position": position_of(&main, needle, 0, delta)}),
+        );
+        assert!(
+            completion["items"]
+                .as_array()
+                .is_some_and(|items| items.iter().any(|item| item["label"] == label)),
+            "{needle}: {completion}"
+        );
+    }
+
+    // 悬停与跳转：组合注解使用点里的符号照常解析
+    let hover = client.request_raw(
+        "textDocument/hover",
+        json!({"textDocument": {"uri": url}, "position": position_of(&main, "#user.naOld", 0, 2)}),
+    );
+    assert!(hover.to_string().contains("User"), "{hover}");
+    let definition = client.request_raw(
+        "textDocument/definition",
+        json!({"textDocument": {"uri": url}, "position": position_of(&main, "#user.naOld", 0, 8)}),
+    );
+    // #user 解析到使用点方法的形参（组合注解的求值上下文带上了宿主方法）
+    assert!(definition.to_string().contains("Main.java"), "{definition}");
+    client.shutdown();
+}
+
+#[test]
+fn web_mapping_placeholders_get_binding_diagnostics() {
+    // URI 模板变量和 @PathVariable 绑定的双向核对：
+    // 占位符没人绑定、@PathVariable 找不到占位符、@RequestParam 同名提示。
+    // 语义按 spring-web 7.1.0：参数注解会从被覆写方法继承（AnnotatedMethod），
+    // 契约接口不检查（实现类的参数才生效），@HttpExchange 客户端接口全检查。
+    let main = format!(
+        r##"{MAIN}
+class UserController {{
+    // 1. 占位符没人绑定
+    @org.springframework.web.bind.annotation.GetMapping("/users/{{id}}")
+    String missing(String q) {{ return q; }}
+
+    // 2. 按形参名绑定不上
+    @org.springframework.web.bind.annotation.GetMapping("/users/{{userId}}")
+    String mismatch(@org.springframework.web.bind.annotation.PathVariable Long id) {{ return ""; }}
+
+    // 3. 写成了 @RequestParam
+    @org.springframework.web.bind.annotation.GetMapping("/orders/{{orderId}}")
+    String wrongAnnotation(@org.springframework.web.bind.annotation.RequestParam("orderId") String o) {{ return o; }}
+
+    // 4. 显式名匹配
+    @org.springframework.web.bind.annotation.GetMapping("/users/{{id}}")
+    String explicit(@org.springframework.web.bind.annotation.PathVariable("id") Long x) {{ return ""; }}
+
+    // 5. 正则变量
+    @org.springframework.web.bind.annotation.GetMapping("/reports/{{rid:\\d+}}")
+    String regexVar(@org.springframework.web.bind.annotation.PathVariable Long rid) {{ return ""; }}
+
+    // 6. required = false
+    @org.springframework.web.bind.annotation.GetMapping("/items")
+    String notRequired(@org.springframework.web.bind.annotation.PathVariable(required = false) Long id) {{ return ""; }}
+
+    // 7. Optional 形参
+    @org.springframework.web.bind.annotation.GetMapping("/items")
+    String optionalType(@org.springframework.web.bind.annotation.PathVariable java.util.Optional<Long> id) {{ return ""; }}
+
+    // 8. Map 收下全部变量
+    @org.springframework.web.bind.annotation.GetMapping("/misc/{{a}}/{{b}}")
+    String catchAll(@org.springframework.web.bind.annotation.PathVariable java.util.Map<String, String> vars) {{ return ""; }}
+
+    // 9. 没有映射注解的方法不检查
+    String notMapped(@org.springframework.web.bind.annotation.PathVariable Long id) {{ return ""; }}
+
+    // 14. 常量路径解不出原文，两个方向都不报
+    static final String DETAIL = "/users/{{uid}}";
+
+    @org.springframework.web.bind.annotation.GetMapping(DETAIL)
+    String byConstant(@org.springframework.web.bind.annotation.PathVariable Long uid) {{ return ""; }}
+
+    // 15. 显式名是常量，绑定名证明不了
+    static final String K = "kid";
+
+    @org.springframework.web.bind.annotation.GetMapping("/k/{{kid}}")
+    String constName(@org.springframework.web.bind.annotation.PathVariable(K) Long x) {{ return ""; }}
+
+    // 16. required 是常量，按非必需处理
+    static final boolean NOT_REQUIRED = false;
+
+    @org.springframework.web.bind.annotation.GetMapping("/y")
+    String flagRequired(@org.springframework.web.bind.annotation.PathVariable(value = "yid", required = NOT_REQUIRED) Long v) {{ return ""; }}
+}}
+@org.springframework.web.bind.annotation.RequestMapping("/api/{{version}}")
+class VersionedController {{
+    // 10. 类级前缀里的占位符被绑定
+    @org.springframework.web.bind.annotation.GetMapping("/x")
+    String bound(@org.springframework.web.bind.annotation.PathVariable String version) {{ return ""; }}
+}}
+@org.springframework.web.bind.annotation.RequestMapping("/prefix")
+class ImplController implements Legacy {{
+    // 11. 接口方法上声明的 @PathVariable 对实现类生效（继承的绑定）
+    @Override
+    @org.springframework.web.bind.annotation.GetMapping("/new/{{old}}")
+    public String legacy(Long o) {{ return ""; }}
+}}
+interface Legacy {{
+    @org.springframework.web.bind.annotation.GetMapping("/legacy")
+    String legacy(@org.springframework.web.bind.annotation.PathVariable("old") Long o);
+}}
+// 12. 契约接口不检查（实现类提供绑定）
+interface Contract {{
+    @org.springframework.web.bind.annotation.GetMapping("/c/{{cid}}")
+    String contract();
+}}
+// 13. HTTP 接口客户端全检查
+interface ItemClient {{
+    @org.springframework.web.service.annotation.GetExchange("/items/{{itemId}}")
+    String item(@org.springframework.web.bind.annotation.PathVariable Long itemId);
+
+    @org.springframework.web.service.annotation.GetExchange("/broken/{{bid}}")
+    String broken(String x);
+}}
+// 17. 消息处理器：@DestinationVariable 双向核对
+class ChatHandler {{
+    @org.springframework.messaging.handler.annotation.MessageMapping("/chat/{{room}}")
+    String chat(@org.springframework.messaging.handler.annotation.DestinationVariable String room) {{ return ""; }}
+
+    // 该报：@DestinationVariable 找不到占位符
+    @org.springframework.messaging.handler.annotation.MessageMapping("/chat")
+    String chatBroken(@org.springframework.messaging.handler.annotation.DestinationVariable String broom) {{ return ""; }}
+
+    // 该报：占位符没人绑定
+    @org.springframework.messaging.handler.annotation.MessageMapping("/topic/{{tid}}")
+    String topic(String x) {{ return x; }}
+
+    // 18. 空目的地的 @MessageMapping 是标记用法，不注册也不检查
+    @org.springframework.messaging.handler.annotation.MessageMapping
+    String marker(@org.springframework.messaging.handler.annotation.DestinationVariable String mroom) {{ return ""; }}
+}}
+// 19. SubscribeMapping + 类级 MessageMapping 前缀（前缀占位符没人绑定也该报）
+@org.springframework.messaging.handler.annotation.MessageMapping("/app/{{scope}}")
+class StompController {{
+    @org.springframework.messaging.simp.annotation.SubscribeMapping("/queue/{{qid}}")
+    String queue(String x) {{ return x; }}
+}}
+@org.springframework.messaging.handler.annotation.MessageMapping("/app/{{zone}}")
+class StompBound {{
+    @org.springframework.messaging.simp.annotation.SubscribeMapping("/queue")
+    String queue(@org.springframework.messaging.handler.annotation.DestinationVariable String zone) {{ return ""; }}
+}}
+// 20. ConnectMapping 也检查
+class ConnectHandler {{
+    @org.springframework.messaging.rsocket.annotation.ConnectMapping("/meta/{{route}}")
+    void connect() {{ }}
+}}
+"##
+    );
+    let project = TempProject::new(&[
+        ("java-analyzer.toml", MANUAL_CONFIG),
+        ("src/app/Greeter.java", GREETER),
+        ("src/app/Main.java", &main),
+        (
+            "src/org/springframework/web/bind/annotation/RequestMapping.java",
+            "package org.springframework.web.bind.annotation; public @interface RequestMapping { String[] value() default {}; String[] path() default {}; }",
+        ),
+        (
+            "src/org/springframework/web/bind/annotation/GetMapping.java",
+            "package org.springframework.web.bind.annotation; public @interface GetMapping { String[] value() default {}; String[] path() default {}; }",
+        ),
+        (
+            "src/org/springframework/web/bind/annotation/PathVariable.java",
+            "package org.springframework.web.bind.annotation; public @interface PathVariable { String value() default \"\"; String name() default \"\"; boolean required() default true; }",
+        ),
+        (
+            "src/org/springframework/web/bind/annotation/RequestParam.java",
+            "package org.springframework.web.bind.annotation; public @interface RequestParam { String value() default \"\"; String name() default \"\"; boolean required() default true; }",
+        ),
+        (
+            "src/org/springframework/web/service/annotation/HttpExchange.java",
+            "package org.springframework.web.service.annotation; public @interface HttpExchange { String url() default \"\"; String[] value() default {}; }",
+        ),
+        (
+            "src/org/springframework/web/service/annotation/GetExchange.java",
+            "package org.springframework.web.service.annotation; public @interface GetExchange { String url() default \"\"; String[] value() default {}; }",
+        ),
+        (
+            "src/org/springframework/messaging/handler/annotation/MessageMapping.java",
+            "package org.springframework.messaging.handler.annotation; public @interface MessageMapping { String[] value() default {}; }",
+        ),
+        (
+            "src/org/springframework/messaging/handler/annotation/DestinationVariable.java",
+            "package org.springframework.messaging.handler.annotation; public @interface DestinationVariable { String value() default \"\"; }",
+        ),
+        (
+            "src/org/springframework/messaging/simp/annotation/SubscribeMapping.java",
+            "package org.springframework.messaging.simp.annotation; public @interface SubscribeMapping { String[] value() default {}; }",
+        ),
+        (
+            "src/org/springframework/messaging/rsocket/annotation/ConnectMapping.java",
+            "package org.springframework.messaging.rsocket.annotation; public @interface ConnectMapping { String[] value() default {}; }",
+        ),
+    ]);
+    let mut client = Client::start(&project.root, json!({"textDocument": {"diagnostic": {}}}));
+    let url = project.url("src/app/Main.java");
+    client.open(&url, &main);
+    wait_until_loaded(&mut client, &project);
+    let report = client.request_raw(
+        "textDocument/diagnostic",
+        json!({"textDocument": {"uri": url}}),
+    );
+    let text = report.to_string();
+    // 1/2/13: 占位符没人绑定
+    for expected in ["{id}", "{userId}", "{orderId}", "{bid}"] {
+        assert!(
+            text.contains(&format!("URI template variable '{expected}'")),
+            "missing warning for {expected}: {report}"
+        );
+    }
+    // 2: @PathVariable 找不到占位符
+    assert!(
+        text.contains("@PathVariable 'id' has no matching '{id}'"),
+        "{report}"
+    );
+    // 3: 同名 @RequestParam 提示
+    assert!(
+        text.contains("a @RequestParam parameter is named 'orderId'"),
+        "{report}"
+    );
+    // 17-20: 消息家族
+    for expected in [
+        "destination template variable '{tid}'",
+        "destination template variable '{qid}'",
+        "destination template variable '{scope}'",
+        "destination template variable '{route}'",
+        "not bound by any @DestinationVariable parameter",
+    ] {
+        assert!(text.contains(expected), "missing {expected}: {report}");
+    }
+    assert!(
+        text.contains("@DestinationVariable 'broom' has no matching '{broom}'"),
+        "{report}"
+    );
+    // 4-16、18-20: 不该报的都不报
+    for absent in [
+        "'{rid}'",
+        "'{a}'",
+        "'{version}'",
+        "'{old}'",
+        "'{cid}'",
+        "'{itemId}'",
+        // 14/15/16: 常量路径、常量名、常量 required
+        "'{uid}'",
+        "'{kid}'",
+        "'{yid}'",
+        // 17: 已绑定
+        "'{room}'",
+        // 18: 空目的地是标记用法
+        "'{mroom}'",
+        // 19: 前缀占位符已绑定
+        "'{zone}'",
+        "zzz",
+    ] {
+        assert!(!text.contains(absent), "unexpected {absent}: {report}");
+    }
+    client.shutdown();
+}
+
+#[test]
+fn scheduled_annotations_get_diagnostics() {
+    // @Scheduled 的启动期失败：非法 cron（CronExpression.parse 的移植）、
+    // 触发属性缺失、initialDelay 冲突。只查字面量，常量和 ${...} 跳过。
+    let main = format!(
+        r#"{MAIN}
+class Jobs {{
+    // 该报：unix 五段式
+    @org.springframework.scheduling.annotation.Scheduled(cron = "0 0 * * *")
+    void unixStyle() {{ }}
+
+    // 该报：秒越界
+    @org.springframework.scheduling.annotation.Scheduled(cron = "70 * * * * *")
+    void badSeconds() {{ }}
+
+    // 不该报：合法
+    @org.springframework.scheduling.annotation.Scheduled(cron = "0 0 9-17/2 * * MON-FRI")
+    void valid() {{ }}
+
+    // 不该报：禁用值
+    @org.springframework.scheduling.annotation.Scheduled(cron = "-")
+    void disabled() {{ }}
+
+    // 不该报：占位符
+    @org.springframework.scheduling.annotation.Scheduled(cron = "${{jobs.cron}}")
+    void placeholder() {{ }}
+
+    // 不该报：常量解不出原文
+    static final String DAILY = "88 0 * * *";
+
+    @org.springframework.scheduling.annotation.Scheduled(cron = DAILY)
+    void constant() {{ }}
+
+    // 该报：没有触发属性
+    @org.springframework.scheduling.annotation.Scheduled(zone = "UTC")
+    void noTrigger() {{ }}
+
+    // 该报：cron + initialDelay
+    @org.springframework.scheduling.annotation.Scheduled(cron = "0 0 * * * *", initialDelay = 5000)
+    void cronWithInitialDelay() {{ }}
+
+    // 该报：两种 initialDelay 同时给
+    @org.springframework.scheduling.annotation.Scheduled(fixedRate = 5000, initialDelay = 1000, initialDelayString = "2000")
+    void bothInitialDelays() {{ }}
+
+    // 不该报：fixedRate 正常
+    @org.springframework.scheduling.annotation.Scheduled(fixedRate = 5000)
+    void fixed() {{ }}
+}}
+"#
+    );
+    let project = TempProject::new(&[
+        ("java-analyzer.toml", MANUAL_CONFIG),
+        ("src/app/Greeter.java", GREETER),
+        ("src/app/Main.java", &main),
+        (
+            "src/org/springframework/scheduling/annotation/Scheduled.java",
+            "package org.springframework.scheduling.annotation; public @interface Scheduled { String cron() default \"\"; String zone() default \"\"; long fixedDelay() default -1; String fixedDelayString() default \"\"; long fixedRate() default -1; String fixedRateString() default \"\"; long initialDelay() default -1; String initialDelayString() default \"\"; }",
+        ),
+    ]);
+    let mut client = Client::start(&project.root, json!({"textDocument": {"diagnostic": {}}}));
+    let url = project.url("src/app/Main.java");
+    client.open(&url, &main);
+    wait_until_loaded(&mut client, &project);
+    let report = client.request_raw(
+        "textDocument/diagnostic",
+        json!({"textDocument": {"uri": url}}),
+    );
+    let text = report.to_string();
+    for expected in [
+        "invalid cron expression",
+        "cron expression must consist of 6 fields (found 5",
+        "seconds value 70 in '70' is out of range 0-59",
+        "'initialDelay' is not supported for cron triggers",
+        "not both",
+        "exactly one of the 'cron', 'fixedDelay' or 'fixedRate' attributes is required",
+        "scheduled-misconfiguration",
+    ] {
+        assert!(text.contains(expected), "missing {expected}: {report}");
+    }
+    for absent in ["9-17/2", "jobs.cron", "88 0"] {
+        assert!(!text.contains(absent), "unexpected {absent}: {report}");
     }
     client.shutdown();
 }

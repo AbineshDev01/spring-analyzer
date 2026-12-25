@@ -281,6 +281,7 @@ fn server_capabilities(config: &Config) -> anyhow::Result<serde_json::Value> {
                 ".".to_owned(),
                 "@".to_owned(),
                 ":".to_owned(),
+                "\"".to_owned(),
                 // 文档注释里的 `{@link Foo#`
                 "#".to_owned(),
             ]),
@@ -395,6 +396,8 @@ fn server_capabilities(config: &Config) -> anyhow::Result<serde_json::Value> {
             [
                 <lsp_ext::ClassFile as lsp::request::Request>::METHOD,
                 <lsp_ext::SpringBeanMarkers as lsp::request::Request>::METHOD,
+                <lsp_ext::SpringBootMainClasses as lsp::request::Request>::METHOD,
+                <lsp_ext::JunitTests as lsp::request::Request>::METHOD,
                 <lsp_ext::SpringAopMarkers as lsp::request::Request>::METHOD,
                 <lsp_ext::SpringAopAdvised as lsp::request::Request>::METHOD,
                 <lsp_ext::SpringEventMarkers as lsp::request::Request>::METHOD,

@@ -1,0 +1,51 @@
++ @inventory.items[0].name
++ @'legacy.inventory'.name
++ &'legacy.inventory'.name
++ #check(#root, #this)
++ {[0], 'one', 'it''s here', "he said ""yes"""}
++ {:}
++ {'a': 1, 'b': {2,3}}
++ {1, 2, 3}.?[#this > 1]
++ {1, 2, 3}.^[#this > 1]
++ {1, 2, 3}.$[#this > 1]
++ {1, 2, 3}?.![#this * 2]
++ #items?.?[name != null]?.![name]?.[0]
++ T(java.time.LocalDate).now().toString()
++ T(String[][])
++ T(int)
++ new java.lang.String('text')
++ new int[2][3]
++ new int[]{1,2}
++ new String[]{'a','b'}
++ #n = -1 + 2 * 3 ^ 4
++ ++#n + #m--
++ true and not false or !false
++ 1 lt 2 && 3 ge 2 || 3 ne 4
++ 2 eq 2 and 3 le 4 and 5 gt 4
++ 5 div 2 + 5 mod 2
++ 'abc' matches '[a-z]+' and 5 between {1,10}
++ #name instanceof T(String)
++ #name != null ? #name.toUpperCase() : 'none'
++ #name ?: 'none'
++ (true ? 'true' : 'false').length()
++ 0xFF + 0xFFL + 1e-4 + 3.14f + 2D
++ $name + _name
+- 1 +
+- #items?.
+- #items?[true]
+- {'a':}
+- {1,2:3}
+- {'a':1,2}
++ T(java..lang.String)
+- new java.lang.String(
+- 'unterminated
+- 0x
+- 1e+
+- 0b001
+- .5
+- #x > 0 > 2
+- @
+- #
+- 1 | 2
+- foo bar
+- #name ? 'yes'

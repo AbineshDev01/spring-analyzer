@@ -15,6 +15,10 @@ use syntax::{
 pub enum HlTag {
     Symbol(SymbolKind),
     Keyword,
+    String,
+    Number,
+    Comment,
+    Operator,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -115,6 +119,12 @@ pub(crate) fn highlight(db: &dyn Db, file: SourceFile, range: Option<TextRange>)
             continue;
         };
         let kind = token.kind();
+        if matches!(kind, SyntaxKind::STRING_LITERAL | SyntaxKind::TEXT_BLOCK) {
+            crate::spring_spel::highlight(db, file, &token, range, &mut res);
+            crate::java_query::highlight(db, file, &token, range, &mut res);
+            crate::pointcut::highlight(db, file, &token, range, &mut res);
+            continue;
+        }
         if kind.is_contextual_keyword() {
             res.push(HlRange {
                 range: token.text_range(),

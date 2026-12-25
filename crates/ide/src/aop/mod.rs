@@ -21,10 +21,18 @@
 //! 模块是私有的，示例不能作为 doctest 编译；`tests::documented_pipeline_parses_resolves_and_matches`
 //! 用同样的调用顺序检查这条流水线。
 //!
-//! [`parse`] 只接受本切片支持的设计符：`execution(...)`、`within(...)`、`@annotation(...)`、
-//! `@within(...)`、具名 pointcut 引用、`&&` / `||` / `!` 和括号。出现其它设计符（`args`、
-//! `this`、`target`、`bean`、`cflow`、`@args` 等，见 [`PointcutError::UnsupportedDesignator`]）
-//! 时整个表达式返回错误：调用方应当整条 advice 都不显示标记，而不是部分匹配或静默当作不匹配。
+//! [`parse`] 接受 Spring AOP 支持的全部 designator（`AspectJExpressionPointcut` 的
+//! `SUPPORTED_PRIMITIVES`）：`execution(...)`、`within(...)`、`args(...)`、`this(...)`、
+//! `target(...)`、`@annotation(...)`、`@within(...)`、`@args(...)`、`@this(...)`、
+//! `@target(...)`、Spring 特有的 `bean(...)`、带或不带实参的具名 pointcut 引用，以及
+//! `&&` / `||` / `!`（可以写成 `and` / `or` / `not`）和括号。出现其它 designator（`call`、
+//! `get`、`set`、`handler`、`cflow`、`if`、`withincode` 等，见
+//! [`PointcutError::UnsupportedDesignator`]）时整个表达式返回错误：Spring 会在启动时拒绝
+//! 这些写法。
+//!
+//! 其中 `args` / `this` / `target` / `@args` / `@this` / `@target` / `bean` 的匹配语义依赖
+//! 连接点的运行时状态（实参类型、代理类型、bean 名），静态分析无法精确展开：含它们的
+//! advice 不产生静态标记（见 [`Pointcut::has_dynamic_parts`]），与解析失败同等对待。
 //!
 //! # 匹配语义
 //!
@@ -72,10 +80,14 @@ pub use parser::parse;
 /// pointcut 解析或具名引用展开时的错误。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PointcutError {
-    /// 本切片不支持的 designator；`@` 开头的名字带 `@`（例如 `@args`）。
+    /// Spring AOP 不支持的 designator（`AspectJExpressionPointcut` 的
+    /// `SUPPORTED_PRIMITIVES` 之外：`call`、`get`、`set`、`handler`、`cflow`、
+    /// `if`、`withincode` 等）；`@` 开头的名字带 `@`（例如 `@withincode`）。
+    /// `offset` 是名字在输入里的字节位置。
     ///
-    /// 出现任何一种时整条 advice 都不应产生标记。
-    UnsupportedDesignator(String),
+    /// Spring 在启动时会为这些 designator 抛
+    /// `IllegalArgumentException: unsupported pointcut primitive`。
+    UnsupportedDesignator { name: String, offset: usize },
     /// 语法错误；`offset` 是输入里的字节位置。
     Malformed { offset: usize, message: String },
     /// 具名 pointcut 引用找不到定义。
@@ -84,12 +96,15 @@ pub enum PointcutError {
     AmbiguousReference(String),
     /// 具名 pointcut 引用成环。
     CyclicReference(String),
+    /// 带实参的具名 pointcut 引用（`move(fe)`）：实参把值绑定到 advice 的形参上，
+    /// 静态分析无法展开。
+    BoundReference(String),
 }
 
 impl std::fmt::Display for PointcutError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            PointcutError::UnsupportedDesignator(name) => {
+            PointcutError::UnsupportedDesignator { name, .. } => {
                 write!(f, "unsupported pointcut designator `{name}`")
             }
             PointcutError::Malformed { offset, message } => {
@@ -103,6 +118,9 @@ impl std::fmt::Display for PointcutError {
             }
             PointcutError::CyclicReference(reference) => {
                 write!(f, "cyclic named pointcut reference `{reference}`")
+            }
+            PointcutError::BoundReference(reference) => {
+                write!(f, "named pointcut reference `{reference}` binds arguments")
             }
         }
     }
@@ -122,6 +140,21 @@ pub enum Pointcut {
     MethodAnnotation(TypePattern),
     /// `@within(...)`：声明类型上的注解。
     TypeAnnotation(TypePattern),
+    /// `args(...)`：连接点实参的运行时类型。动态语义，静态标记不展开。
+    Args(ParamPattern),
+    /// `this(...)`：代理对象的运行时类型。动态语义。
+    This(TypePattern),
+    /// `target(...)`：目标对象的运行时类型。动态语义。
+    Target(TypePattern),
+    /// `@args(...)`：实参运行时类型上的注解。动态语义。
+    ArgsAnnotation(ParamPattern),
+    /// `@this(...)`：代理对象运行时类型上的注解。动态语义。
+    ThisAnnotation(TypePattern),
+    /// `@target(...)`：目标对象运行时类型上的注解。动态语义。
+    TargetAnnotation(TypePattern),
+    /// `bean(...)`：Spring 特有的 bean 名字模式（`AspectJExpressionPointcut` 的
+    /// `BeanNamePointcutDesignatorHandler`）。
+    Bean(String),
     /// 具名 `@Pointcut` 引用，先经 [`Pointcuts::resolve`] 展开。
     Reference(PointcutRef),
 }
@@ -167,11 +200,24 @@ impl Pointcut {
             Pointcut::TypeAnnotation(pattern) => {
                 Pointcut::TypeAnnotation(pattern.with_scopes(scopes))
             }
-            Pointcut::Reference(_) => self.clone(),
+            Pointcut::This(pattern) => Pointcut::This(pattern.with_scopes(scopes)),
+            Pointcut::Target(pattern) => Pointcut::Target(pattern.with_scopes(scopes)),
+            Pointcut::ThisAnnotation(pattern) => {
+                Pointcut::ThisAnnotation(pattern.with_scopes(scopes))
+            }
+            Pointcut::TargetAnnotation(pattern) => {
+                Pointcut::TargetAnnotation(pattern.with_scopes(scopes))
+            }
+            Pointcut::Args(params) => Pointcut::Args(params.with_scopes(scopes)),
+            Pointcut::ArgsAnnotation(params) => {
+                Pointcut::ArgsAnnotation(params.with_scopes(scopes))
+            }
+            Pointcut::Bean(_) | Pointcut::Reference(_) => self.clone(),
         }
     }
 
-    /// 收集 `@annotation` / `@within` 里的类型名（不含结尾 `+` 和数组后缀）。
+    /// 收集 `@annotation` / `@within` / `@args` / `@this` / `@target` 里的类型名（不含结尾 `+`
+    /// 和数组后缀）。
     ///
     /// 集成层在匹配前检查这些名字：带通配符的按文本匹配，其余的必须能在作用域里找到注解
     /// 类型，否则整条 advice 不匹配。`@Pointcut` 定义里的名字同样适用。
@@ -183,10 +229,28 @@ impl Pointcut {
                     collect(right, out);
                 }
                 Pointcut::Not(inner) => collect(inner, out),
-                Pointcut::MethodAnnotation(pattern) | Pointcut::TypeAnnotation(pattern) => {
+                Pointcut::MethodAnnotation(pattern)
+                | Pointcut::TypeAnnotation(pattern)
+                | Pointcut::ThisAnnotation(pattern)
+                | Pointcut::TargetAnnotation(pattern) => {
                     out.push(pattern.as_str());
                 }
-                Pointcut::Execution(_) | Pointcut::Within(_) | Pointcut::Reference(_) => {}
+                Pointcut::ArgsAnnotation(params) => {
+                    if let ParamPattern::List(items) = params {
+                        for item in items {
+                            if let Param::Type(pattern) = item {
+                                out.push(pattern.as_str());
+                            }
+                        }
+                    }
+                }
+                Pointcut::Execution(_)
+                | Pointcut::Within(_)
+                | Pointcut::This(_)
+                | Pointcut::Target(_)
+                | Pointcut::Args(_)
+                | Pointcut::Bean(_)
+                | Pointcut::Reference(_) => {}
             }
         }
         let mut out = Vec::new();
@@ -194,10 +258,44 @@ impl Pointcut {
         out
     }
 
+    /// 表达式是否含有语义依赖运行时状态的 designator（`args`、`this`、`target`、
+    /// `@args`、`@this`、`@target`、`bean`）。
+    ///
+    /// 这些 designator 在 AspectJ 里按连接点的运行时类型 / 实参 / bean 名匹配，静态分析
+    /// 只能近似（可能漏匹配）；为了不显示错误的标记，含它们的 advice 不参与静态标记，
+    /// 与解析失败同等对待。编辑器高亮 / 补全 / 诊断不受影响。
+    pub fn has_dynamic_parts(&self) -> bool {
+        fn collect(pointcut: &Pointcut) -> bool {
+            match pointcut {
+                Pointcut::And(left, right) | Pointcut::Or(left, right) => {
+                    collect(left) || collect(right)
+                }
+                Pointcut::Not(inner) => collect(inner),
+                Pointcut::Args(_)
+                | Pointcut::This(_)
+                | Pointcut::Target(_)
+                | Pointcut::ArgsAnnotation(_)
+                | Pointcut::ThisAnnotation(_)
+                | Pointcut::TargetAnnotation(_)
+                | Pointcut::Bean(_) => true,
+                Pointcut::Execution(_)
+                | Pointcut::Within(_)
+                | Pointcut::MethodAnnotation(_)
+                | Pointcut::TypeAnnotation(_)
+                | Pointcut::Reference(_) => false,
+            }
+        }
+        collect(self)
+    }
+
     /// 判断一个方法连接点是否匹配。
     ///
     /// 含具名引用的表达式必须先经 [`Pointcuts::resolve`] 展开；残留的引用没有解析环境，这里
     /// 只返回 `false`，调用方应当把展开错误当作整条 advice 不匹配。
+    ///
+    /// 动态 designator（`args`、`this`、`target`、`@args`、`@this`、`@target`、`bean`，
+    /// 见 [`Pointcut::has_dynamic_parts`]）在这里也返回 `false`：调用方要先用
+    /// [`Pointcut::has_dynamic_parts`] 过滤，不要依赖这个结果。
     pub fn matches(&self, ctx: &impl JoinPointContext) -> bool {
         match self {
             Pointcut::And(left, right) => left.matches(ctx) && right.matches(ctx),
@@ -213,7 +311,14 @@ impl Pointcut {
                 .type_annotations()
                 .iter()
                 .any(|name| pattern.matches_text(name)),
-            Pointcut::Reference(_) => false,
+            Pointcut::Args(_)
+            | Pointcut::This(_)
+            | Pointcut::Target(_)
+            | Pointcut::ArgsAnnotation(_)
+            | Pointcut::ThisAnnotation(_)
+            | Pointcut::TargetAnnotation(_)
+            | Pointcut::Bean(_)
+            | Pointcut::Reference(_) => false,
         }
     }
 }
@@ -530,6 +635,21 @@ impl ParamPattern {
             ParamPattern::List(items) => match_params(items, actual, ctx),
         }
     }
+
+    fn with_scopes(&self, scopes: &[String]) -> ParamPattern {
+        match self {
+            ParamPattern::Any => ParamPattern::Any,
+            ParamPattern::List(items) => ParamPattern::List(
+                items
+                    .iter()
+                    .map(|item| match item {
+                        Param::AnySequence => Param::AnySequence,
+                        Param::Type(pattern) => Param::Type(pattern.with_scopes(scopes)),
+                    })
+                    .collect(),
+            ),
+        }
+    }
 }
 
 fn match_params(items: &[Param], actual: &[String], ctx: &impl JoinPointContext) -> bool {
@@ -544,11 +664,15 @@ fn match_params(items: &[Param], actual: &[String], ctx: &impl JoinPointContext)
     }
 }
 
-/// 具名 pointcut 引用：`name()`、`Type.name()` 或 `com.example.Type.name()`。
+/// 具名 pointcut 引用：`name()`、`Type.name()` 或 `com.example.Type.name()`。引用可以带
+/// 实参（`move(fe)`）：实参把值绑定到 advice 的形参上（AspectJ 的 pointcut formal
+/// binding），静态分析不展开。
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct PointcutRef {
     /// 点分的各段，最后一段是 pointcut 名。
     segments: Vec<String>,
+    /// 引用实参里的名字（`move(fe, count)` 是 `["fe", "count"]`）。
+    args: Vec<String>,
 }
 
 impl PointcutRef {
@@ -560,6 +684,11 @@ impl PointcutRef {
     /// 声明它的类型（除最后一段以外的部分）；单段引用没有类型。
     pub fn type_name(&self) -> Option<String> {
         (self.segments.len() > 1).then(|| self.segments[..self.segments.len() - 1].join("."))
+    }
+
+    /// 引用是否带实参（带实参的引用有绑定语义，静态分析不展开）。
+    pub fn binds_arguments(&self) -> bool {
+        !self.args.is_empty()
     }
 }
 
@@ -627,7 +756,17 @@ impl Pointcuts {
             Pointcut::Within(pattern) => Pointcut::Within(pattern.clone()),
             Pointcut::MethodAnnotation(pattern) => Pointcut::MethodAnnotation(pattern.clone()),
             Pointcut::TypeAnnotation(pattern) => Pointcut::TypeAnnotation(pattern.clone()),
+            Pointcut::This(pattern) => Pointcut::This(pattern.clone()),
+            Pointcut::Target(pattern) => Pointcut::Target(pattern.clone()),
+            Pointcut::ThisAnnotation(pattern) => Pointcut::ThisAnnotation(pattern.clone()),
+            Pointcut::TargetAnnotation(pattern) => Pointcut::TargetAnnotation(pattern.clone()),
+            Pointcut::Args(params) => Pointcut::Args(params.clone()),
+            Pointcut::ArgsAnnotation(params) => Pointcut::ArgsAnnotation(params.clone()),
+            Pointcut::Bean(name) => Pointcut::Bean(name.clone()),
             Pointcut::Reference(reference) => {
+                if reference.binds_arguments() {
+                    return Err(PointcutError::BoundReference(reference.to_string()));
+                }
                 let (entry_owner, name) = self.lookup(reference, owner)?;
                 let key = (entry_owner.clone(), name.clone());
                 if stack.contains(&key) {
