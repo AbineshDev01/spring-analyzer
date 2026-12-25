@@ -1038,7 +1038,12 @@ fn project_classpath_of_maven_modules() {
     assert_eq!(runtime["modulePaths"], json!([]));
     assert_eq!(runtime["encoding"], "UTF-8");
     // runtime 只带主源码根；test 再加测试源码根
-    assert_eq!(runtime["sourceRoots"], strings(&["app/src/main/java"]));
+    // 源码根在 Windows 上混用两种分隔符，按路径而不是按字符串比较
+    let source_roots = |result: &Value| -> Vec<std::path::PathBuf> {
+        let roots = result["sourceRoots"].as_array().unwrap();
+        roots.iter().map(|r| r.as_str().unwrap().into()).collect()
+    };
+    assert_eq!(source_roots(&runtime), [project.path("app/src/main/java")]);
 
     let build_order = |result: &Value| -> Vec<String> {
         let steps = result["buildOrder"].as_array().unwrap();
@@ -1081,8 +1086,13 @@ fn project_classpath_of_maven_modules() {
             "app test"
         ]
     );
-    let expected_roots = strings(&["app/src/main/java", "app/src/test/java"]);
-    assert_eq!(test["sourceRoots"], expected_roots);
+    assert_eq!(
+        source_roots(&test),
+        [
+            project.path("app/src/main/java"),
+            project.path("app/src/test/java")
+        ]
+    );
     // 模块目录加显式 scope 也行
     let by_dir = client.request_raw(
         "java-analyzer/projectClasspath",
