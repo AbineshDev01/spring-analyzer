@@ -47,10 +47,10 @@ for this server, with run configurations, a test console and debugging. It downl
 
 A JDK must be installed; the server finds it on its own, or set `jdkHome`.
 
-**Linux and Intel Macs** (on Apple Silicon, build from source; there is no download yet)
+**Linux and macOS**
 
 ```sh
-os=$(uname -s | sed 's/Darwin/macos/;s/Linux/linux/'); arch=$(uname -m)
+os=$(uname -s | sed 's/Darwin/macos/;s/Linux/linux/'); arch=$(uname -m | sed 's/arm64/aarch64/')
 mkdir -p ~/.local/bin
 curl -fL "https://github.com/AbineshDev01/spring-analyzer/releases/latest/download/spring-analyzer-$os-$arch.gz" \
   | gunzip > ~/.local/bin/spring-analyzer && chmod +x ~/.local/bin/spring-analyzer
