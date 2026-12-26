@@ -476,8 +476,11 @@ fn move_one(
             if !is_simple_name_ref(&name_ref) {
                 continue;
             }
-            let Some(Definition::Class(class)) = sema.classify_name_ref(file, &name_ref) else {
-                continue;
+            // `new Foo()` 里的名字指向构造器；下面按名字核对，别的方法不会算进来
+            let class = match sema.classify_name_ref(file, &name_ref) {
+                Some(Definition::Class(class)) => class,
+                Some(Definition::Method(method)) => method.class,
+                _ => continue,
             };
             let Some(qualified) = importable_name(db, class) else {
                 continue;

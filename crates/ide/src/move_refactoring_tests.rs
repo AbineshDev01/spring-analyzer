@@ -2329,3 +2329,41 @@ class B {
         "{error:?}"
     );
 }
+
+#[test]
+fn a_moved_class_imports_what_it_only_creates() {
+    let fx = fixture(
+        r#"
+//- /app/Asked.java
+package app;
+record Asked(String product) {}
+//- /app/Log.java
+package app;
+class Log {}
+//- /app/Shop.java
+package app;
+public class Shop {
+    Object asked() { return new Asked("tea"); }
+    Object log() { return new Log(); }
+}
+//- /app/Main.java
+package app;
+class Main {
+    Object shop() { return new Shop(); }
+}
+"#,
+    );
+    let (change, _) = crate::move_refactoring::move_edit(
+        &fx.db,
+        at(&fx, "class Shop"),
+        &choice("package", "app.text"),
+        crate::MoveKind::Type,
+    )
+    .unwrap();
+    let applied = apply(&fx, &change);
+    let shop = text(&applied, "/app/Shop.java");
+    assert!(shop.contains("import app.Asked;"), "{shop}");
+    assert!(shop.contains("import app.Log;"), "{shop}");
+    let main = text(&applied, "/app/Main.java");
+    assert!(main.contains("import app.text.Shop;"), "{main}");
+}

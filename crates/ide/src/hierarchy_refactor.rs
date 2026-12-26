@@ -794,6 +794,24 @@ fn dependencies_of(
     Ok(result)
 }
 
+/// 没有初始值的 `final` 字段由构造器或初始化块赋值，赋值的代码留在原来的类里：不能移走。
+fn refuse_blank_final(member: &Member) -> Result<(), Vec<String>> {
+    let ast::Member::FieldDecl(field) = &member.decl else {
+        return Ok(());
+    };
+    let is_final = field
+        .modifier_list()
+        .is_some_and(|modifiers| modifiers.has(SyntaxKind::FINAL_KW));
+    if is_final && field.declarators().any(|d| d.initializer().is_none()) {
+        return Err(fail(base_db::tr!(
+            "`{}` 是在构造器或初始化块里赋值的 final 字段，不能移到别的类",
+            "`{}` is a final field assigned in a constructor or initializer, so it cannot move to another class",
+            member.name
+        )));
+    }
+    Ok(())
+}
+
 fn add_imports(
     db: &dyn Db,
     source: &ClassAt,
@@ -1037,6 +1055,7 @@ pub(crate) fn pull_up_edit(
     let mut prepared = Vec::new();
     let mut imports = Vec::new();
     for (member, abstracted) in moving {
+        refuse_blank_final(&member)?;
         let own_indent = line_indent(&source.text, member.decl.syntax().text_range().start());
         if abstracted {
             let ast::Member::MethodDecl(method) = &member.decl else {
@@ -1178,6 +1197,7 @@ pub(crate) fn push_down_edit(
                 choice.id
             ))
         })?;
+        refuse_blank_final(member)?;
         let abstracted = choice.make_abstract && member.kind == HierarchyMemberKind::Method;
         if abstracted && !member.abstractable {
             return Err(fail(base_db::tr!(
