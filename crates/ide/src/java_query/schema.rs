@@ -15,10 +15,10 @@ pub(super) type Tables = BTreeMap<String, BTreeSet<String>>;
 pub(super) struct Entity {
     pub name: String,
     pub class: ClassId,
-    table: String,
+    pub table: String,
 }
 
-fn mapping(
+pub(super) fn mapping(
     db: &dyn Db,
     file: SourceFile,
     node: &syntax::SyntaxNode,
@@ -43,7 +43,7 @@ fn attribute(annotation: &ast::Annotation, key: &str) -> Option<String> {
 }
 
 #[salsa::tracked]
-fn file_entities(db: &dyn Db, file: SourceFile) -> Arc<Vec<Entity>> {
+pub(super) fn file_entities(db: &dyn Db, file: SourceFile) -> Arc<Vec<Entity>> {
     let root = base_db::parse(db, file).syntax_node();
     let sema = Semantics::new(db);
     Arc::new(
@@ -402,7 +402,8 @@ pub(super) fn tables(db: &dyn Db, file: SourceFile) -> Tables {
 }
 
 fn ddl(text: &str, tables: &mut Tables) {
-    let tokens = lex(text, super::Dialect::Sql);
+    let mut tokens = lex(text, super::Dialect::Sql);
+    tokens.retain(|token| !token.hidden);
     let tokens = tokens.iter().map(|token| token.word).collect::<Vec<_>>();
     let mut at = 0;
     while let Some(token) = tokens.get(at) {

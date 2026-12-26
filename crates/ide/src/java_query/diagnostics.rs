@@ -12,7 +12,7 @@ use syntax::{
     SyntaxKind, TextRange, TextSize,
 };
 
-use super::{jpql, lex, source, Dialect};
+use super::{jpql, lex, live_check, source, Dialect};
 use crate::spring_spel::JavaStringSource;
 use crate::{Diagnostic, DiagnosticCode, Severity};
 
@@ -28,6 +28,13 @@ pub(crate) fn diagnostics(db: &dyn Db, file: SourceFile) -> Vec<Diagnostic> {
     let sema = Semantics::new(db);
     let mut diagnostics = Vec::new();
     let mut reported_sql = HashSet::new();
+    // 第一次用到时才解析实时结构
+    let checker = std::cell::OnceCell::new();
+    let checker = || {
+        checker
+            .get_or_init(|| live_check::Checker::new(db, file))
+            .as_ref()
+    };
     source::scan(
         db,
         &sema,
@@ -42,8 +49,54 @@ pub(crate) fn diagnostics(db: &dyn Db, file: SourceFile) -> Vec<Diagnostic> {
             let StaticQuery {
                 mut text, pieces, ..
             } = query;
+            let range_of = |problem: &Range<usize>, length: usize| {
+                pieces
+                    .iter()
+                    .find_map(
+                        |QueryPiece {
+                             file: piece_file,
+                             query: piece,
+                             start,
+                             decoded,
+                         }| {
+                            (*piece_file == file
+                                && (piece.contains(&problem.start)
+                                    || problem.is_empty()
+                                        && problem.start == length
+                                        && piece.end == length))
+                                .then(|| {
+                                    let range = problem.start - piece.start
+                                        ..problem.end.min(piece.end) - piece.start;
+                                    decoded.as_ref().map_or_else(
+                                        || {
+                                            TextRange::new(
+                                                *start + TextSize::try_from(range.start).unwrap(),
+                                                *start + TextSize::try_from(range.end).unwrap(),
+                                            )
+                                        },
+                                        |decoded| decoded.range(range.clone()),
+                                    )
+                                })
+                        },
+                    )
+                    .unwrap_or_else(|| expr.syntax().text_range())
+            };
             let (problem, message, prefix) = if dialect == Dialect::Sql {
-                let (span, message) = sql_problem(&text)?;
+                let Some((span, message)) = sql_problem(&text) else {
+                    for (span, code, message) in checker()?.query(&text) {
+                        let range = range_of(&span, text.len());
+                        if reported_sql.insert((range, message.clone())) {
+                            diagnostics.push(Diagnostic {
+                                range,
+                                message: format!("SQL: {message}"),
+                                severity: Severity::Warning,
+                                code,
+                                unused: false,
+                            });
+                        }
+                    }
+                    return None;
+                };
                 (span, message, "SQL")
             } else {
                 let repository = annotation.filter(|annotation| {
@@ -91,36 +144,7 @@ pub(crate) fn diagnostics(db: &dyn Db, file: SourceFile) -> Vec<Diagnostic> {
                 };
                 (problem, message, "JPQL")
             };
-            let range = pieces
-                .iter()
-                .find_map(
-                    |QueryPiece {
-                         file: piece_file,
-                         query: piece,
-                         start,
-                         decoded,
-                     }| {
-                        (*piece_file == file
-                            && (piece.contains(&problem.start)
-                                || problem.is_empty()
-                                    && problem.start == text.len()
-                                    && piece.end == text.len()))
-                        .then(|| {
-                            let range = problem.start - piece.start
-                                ..problem.end.min(piece.end) - piece.start;
-                            decoded.as_ref().map_or_else(
-                                || {
-                                    TextRange::new(
-                                        *start + TextSize::try_from(range.start).unwrap(),
-                                        *start + TextSize::try_from(range.end).unwrap(),
-                                    )
-                                },
-                                |decoded| decoded.range(range.clone()),
-                            )
-                        })
-                    },
-                )
-                .unwrap_or_else(|| expr.syntax().text_range());
+            let range = range_of(&problem, text.len());
             if dialect == Dialect::Sql && !reported_sql.insert((range, message.clone())) {
                 return None;
             }
@@ -135,6 +159,20 @@ pub(crate) fn diagnostics(db: &dyn Db, file: SourceFile) -> Vec<Diagnostic> {
         },
     );
     diagnostics.extend(super::unbound::diagnostics(db, file, &root, &sema));
+    if root
+        .descendants()
+        .filter_map(ast::Annotation::cast)
+        .any(|annotation| {
+            annotation
+                .name()
+                .and_then(|name| name.segments().last().cloned())
+                .is_some_and(|name| name == "Entity")
+        })
+    {
+        if let Some(checker) = checker() {
+            diagnostics.extend(checker.mappings(db, file, &root));
+        }
+    }
     diagnostics
 }
 

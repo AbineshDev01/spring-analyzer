@@ -5,12 +5,19 @@ mod diagnostics;
 mod highlight;
 mod jpql;
 mod jpql_types;
+mod live;
+mod live_check;
+mod live_ide;
+#[cfg(test)]
+mod live_tests;
 mod schema;
 mod source;
+mod sql_refs;
 mod unbound;
 
 pub(crate) use diagnostics::diagnostics;
 pub(crate) use highlight::highlight;
+pub(crate) use live_ide::{goto_definition, hover};
 
 use std::collections::BTreeMap;
 
@@ -265,11 +272,30 @@ pub(crate) fn complete(
                 .keys()
                 .any(|table| table.eq_ignore_ascii_case(name.rsplit('.').next().unwrap_or(name)))
         });
+        let live = live::live(db);
+        // 实时结构里有类型的列用类型作说明
+        let column_type = |table: &str, column: &str| -> String {
+            live.iter()
+                .flat_map(|live| live.find(None, table))
+                .flat_map(|table| &table.columns)
+                .find(|own| own.name.eq_ignore_ascii_case(column) && !own.ty.is_empty())
+                .map_or_else(|| "SQL column".to_owned(), |column| column.ty.clone())
+        };
         if relation {
             for name in tables.keys() {
                 add(name.clone(), class, "SQL table");
             }
         } else if let Some(path) = path {
+            // `schema.` 之后是这个模式里的表
+            for table in live.iter().flat_map(|live| &live.tables) {
+                if table
+                    .schema
+                    .as_deref()
+                    .is_some_and(|schema| schema.eq_ignore_ascii_case(path))
+                {
+                    add(table.name.clone(), class, "SQL table");
+                }
+            }
             let table = aliases
                 .iter()
                 .find_map(|(alias, source)| {
@@ -282,7 +308,7 @@ pub(crate) fn complete(
                 .find(|(name, _)| name.eq_ignore_ascii_case(table))
             {
                 for name in columns {
-                    add(name.clone(), field, "SQL column");
+                    add(name.clone(), field, &column_type(table, name));
                 }
             }
         } else {
@@ -294,7 +320,7 @@ pub(crate) fn complete(
                     .find(|(name, _)| name.eq_ignore_ascii_case(table))
                 {
                     for name in columns {
-                        add(name.clone(), field, "SQL column");
+                        add(name.clone(), field, &column_type(table, name));
                     }
                 }
             }

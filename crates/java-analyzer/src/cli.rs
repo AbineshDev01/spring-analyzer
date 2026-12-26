@@ -276,6 +276,7 @@ pub fn analysis_stats(roots: &[PathBuf]) -> anyhow::Result<()> {
     let module_roots: Vec<PathBuf> = graph.modules.iter().map(|m| m.root.clone()).collect();
     let resources: Vec<base_db::ResourceFile> = vfs::load_spring_configs(&module_roots)
         .into_iter()
+        .chain(vfs::load_live_schemas(&module_roots))
         .chain(vfs::load_dir_configs(
             &module_roots,
             &graph.all_source_roots(),
@@ -287,7 +288,8 @@ pub fn analysis_stats(roots: &[PathBuf]) -> anyhow::Result<()> {
                 .enumerate()
                 .filter(|(_, m)| file.path.starts_with(&m.root))
                 .max_by_key(|(_, m)| m.root.components().count())
-                .map(|(i, _)| base_db::ModuleId(i as u32));
+                .map(|(i, _)| base_db::ModuleId(i as u32))
+                .filter(|_| !vfs::is_live_schema(&file.path));
             base_db::ResourceFile {
                 file_id: vfs.set_disk_contents(&file.path, Some(file.text.clone())),
                 name: file
