@@ -711,6 +711,10 @@ impl Analysis {
                     Self::file(db, position.file_id)
                         .and_then(|file| pointcut::hover(db, file, position.offset))
                 })
+                .or_else(|| {
+                    Self::file(db, position.file_id)
+                        .and_then(|file| java_query::hover(db, file, position.offset))
+                })
                 .or_else(|| hover::hover(db, position)),
         })
     }
@@ -726,6 +730,10 @@ impl Analysis {
                 .or_else(|| {
                     Self::file(db, position.file_id)
                         .and_then(|file| pointcut::goto_definition(db, file, position.offset))
+                })
+                .or_else(|| {
+                    Self::file(db, position.file_id)
+                        .and_then(|file| java_query::goto_definition(db, file, position.offset))
                 })
                 .or_else(|| navigation::goto_definition(db, position)),
         })

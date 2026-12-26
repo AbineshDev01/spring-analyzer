@@ -10661,3 +10661,67 @@ class Jobs {{
     }
     client.shutdown();
 }
+
+/// 启动之后才写下的实时数据库结构：诊断和补全出现；删掉后诊断消失。
+#[test]
+fn live_database_schema_is_watched() {
+    const REPO: &str = "package app;\n\nimport org.springframework.data.jpa.repository.Query;\n\ninterface Repo {\n    @Query(value = \"select u.nmae from users u\", nativeQuery = true)\n    Object find();\n}\n";
+    let project = TempProject::new(&[
+        ("java-analyzer.toml", MANUAL_CONFIG),
+        ("src/app/Repo.java", REPO),
+        (
+            "src/org/springframework/data/jpa/repository/Query.java",
+            "package org.springframework.data.jpa.repository;\npublic @interface Query { String value(); boolean nativeQuery() default false; }\n",
+        ),
+    ]);
+    let mut client = Client::start(&project.root, json!({}));
+    let url = project.url("src/app/Repo.java");
+    client.open(&url, REPO);
+    let codes = |params: &Value| -> Vec<String> {
+        params["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|d| d["code"].as_str())
+            .filter(|code| code.starts_with("unknown-"))
+            .map(str::to_owned)
+            .collect()
+    };
+    // 导入完成（能跳到注解的声明）之后再写结构文件
+    let definition = json!({
+        "textDocument": { "uri": url },
+        "position": position_of(REPO, "@Query", 0, 2),
+    });
+    for () in polling() {
+        let found = client.request_raw("textDocument/definition", definition.clone());
+        if found.as_array().is_some_and(|found| !found.is_empty()) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    let database = project.path(".java-analyzer/database");
+    std::fs::create_dir_all(&database).unwrap();
+    std::fs::write(
+        database.join("schema.sql"),
+        "-- live schema: shop\ncreate table public.users (name text not null);\n",
+    )
+    .unwrap();
+    client.wait_notification("textDocument/publishDiagnostics", |params| {
+        params["uri"] == json!(url) && codes(params) == ["unknown-column"]
+    });
+
+    let completion = client.request_raw(
+        "textDocument/completion",
+        json!({ "textDocument": { "uri": url }, "position": position_of(REPO, "u.nmae", 0, 2) }),
+    );
+    let items = completion["items"].as_array().unwrap();
+    assert_eq!(item(items, "name")["detail"], "text", "{completion}");
+
+    client.notifications.clear();
+    std::fs::remove_file(database.join("schema.sql")).unwrap();
+    client.wait_notification("textDocument/publishDiagnostics", |params| {
+        params["uri"] == json!(url) && codes(params).is_empty()
+    });
+    client.shutdown();
+}

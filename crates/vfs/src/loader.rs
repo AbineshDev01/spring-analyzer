@@ -271,6 +271,30 @@ pub fn load_spring_configs(module_roots: &[PathBuf]) -> Vec<LoadedFile> {
         .collect()
 }
 
+/// 客户端写下的已连接数据库结构：`.java-analyzer/database/schema.sql`。
+/// 同目录的其它 `.sql` 是用户的控制台，从不加载。
+pub fn is_live_schema(path: &Path) -> bool {
+    path.ends_with(".java-analyzer/database/schema.sql")
+}
+
+/// `roots`（模块根和工作区根）下的实时数据库结构。
+pub fn load_live_schemas(roots: &[PathBuf]) -> Vec<LoadedFile> {
+    let mut paths: Vec<PathBuf> = roots
+        .iter()
+        .map(|root| root.join(".java-analyzer/database/schema.sql"))
+        .filter(|path| path.is_file())
+        .collect();
+    paths.sort();
+    paths.dedup();
+    paths
+        .into_iter()
+        .filter_map(|path| {
+            let text = read_file_lossy(&path)?;
+            Some(LoadedFile { path, text })
+        })
+        .collect()
+}
+
 fn collect_sql(dir: &Path, out: &mut Vec<PathBuf>) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
@@ -288,6 +312,9 @@ fn collect_sql(dir: &Path, out: &mut Vec<PathBuf>) {
 }
 
 fn is_sql_schema(path: &Path) -> bool {
+    if path.components().any(|c| c.as_os_str() == ".java-analyzer") {
+        return is_live_schema(path);
+    }
     path.extension().is_some_and(|ext| ext == "sql")
         && (path
             .file_stem()
@@ -612,6 +639,21 @@ mod tests {
             .filter_map(|f| f.path.file_name().and_then(|n| n.to_str()))
             .collect();
         assert_eq!(names, ["lombok.config"]);
+    }
+
+    #[test]
+    fn only_the_live_schema_is_loaded_from_the_database_directory() {
+        let dir = TempDir::new("live-schema");
+        let database = dir.0.join(".java-analyzer/database");
+        std::fs::create_dir_all(&database).unwrap();
+        for name in ["schema.sql", "schema-console.sql", "console.sql"] {
+            std::fs::write(database.join(name), "create table a (b int);").unwrap();
+        }
+        let loaded = load_live_schemas(&[dir.0.clone(), dir.0.clone()]);
+        assert_eq!(loaded.len(), 1);
+        assert!(is_resource_file(&database.join("schema.sql")));
+        assert!(!is_resource_file(&database.join("schema-console.sql")));
+        assert!(!is_resource_file(&database.join("console.sql")));
     }
 
     #[test]

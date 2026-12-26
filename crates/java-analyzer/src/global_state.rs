@@ -514,6 +514,7 @@ impl GlobalState {
             "**/application*.yml",
             "**/application*.yaml",
             "**/schema*.sql",
+            "**/.java-analyzer/database/schema.sql",
             "**/db/{migration,changelog}/**/*.sql",
             "**/bootstrap*.properties",
             "**/bootstrap*.yml",
@@ -1244,6 +1245,15 @@ impl GlobalState {
             let paths: Vec<PathBuf> = event
                 .paths
                 .into_iter()
+                .map(|path| {
+                    if path.ends_with(".java-analyzer") {
+                        path.join("database/schema.sql")
+                    } else if path.ends_with(".java-analyzer/database") {
+                        path.join("schema.sql")
+                    } else {
+                        path
+                    }
+                })
                 .filter(|path| {
                     let in_git = path.components().any(|c| c.as_os_str() == ".git");
                     !in_git
@@ -1434,7 +1444,10 @@ impl GlobalState {
                         .map(|n| n.to_string_lossy().into())
                         .unwrap_or_default(),
                     dir: base_db::file_dir(&path.to_string_lossy()),
-                    module: self.module_containing(path),
+                    // 实时数据库结构对所有模块可见
+                    module: self
+                        .module_containing(path)
+                        .filter(|_| !vfs::is_live_schema(path)),
                     text: vfs.file_contents(file_id)?.clone(),
                 })
             })
@@ -1567,6 +1580,9 @@ impl GlobalState {
                     .map(|m| m.root.clone())
                     .collect();
                 let mut configs = vfs::load_spring_configs(&module_roots);
+                configs.extend(vfs::load_live_schemas(
+                    &[module_roots.as_slice(), &roots].concat(),
+                ));
                 configs.extend(vfs::load_dir_configs(
                     &module_roots,
                     &project.graph.all_source_roots(),
