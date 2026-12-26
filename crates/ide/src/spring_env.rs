@@ -109,7 +109,7 @@ fn env_form(key: &str) -> String {
 
 /// 从哪个应用的角度看模块里的文件：模块自己有启动类就是它自己；库模块只被一个应用用到时是
 /// 那个应用，否则还是它自己。
-fn application_module(db: &dyn Db, module: ModuleId) -> ModuleId {
+pub(crate) fn application_module(db: &dyn Db, module: ModuleId) -> ModuleId {
     let mains = crate::boot_mains::boot_main_classes(db);
     if mains.iter().any(|main| main.module_id == module) {
         return module;
@@ -140,7 +140,11 @@ pub(crate) fn environment_of_file(db: &dyn Db, file_id: FileId) -> Arc<SpringEnv
     environment_for(db, module, test)
 }
 
-pub(crate) fn environment_at(db: &dyn Db, path: &std::path::Path) -> Arc<SpringEnvironment> {
+pub(crate) fn environment_at(
+    db: &dyn Db,
+    path: &std::path::Path,
+    profiles: Option<&[String]>,
+) -> Arc<SpringEnvironment> {
     let (module, test) = match workspace(db).project(db).module_at(path) {
         Some((module, test)) => (Some(module), test),
         None => (None, false),
@@ -151,7 +155,20 @@ pub(crate) fn environment_at(db: &dyn Db, path: &std::path::Path) -> Arc<SpringE
             .collect::<Vec<_>>()
             .windows(2)
             .any(|pair| pair[0].as_os_str() == "src" && pair[1].as_os_str() == "test");
-    environment_for(db, module, test)
+    let Some(profiles) = profiles else {
+        return environment_for(db, module, test);
+    };
+    let mut overrides = vec![SpringOverride {
+        source: "requested".to_owned(),
+        key: "spring.profiles.active".to_owned(),
+        value: profiles.join(","),
+        env: false,
+    }];
+    overrides.extend(workspace(db).spring_overrides(db).iter().cloned());
+    let module = module.map(|module| application_module(db, module));
+    let mut environment = resolve(db, module, test, &overrides);
+    environment.profiles_from = ProfilesFrom::Launch("requested".to_owned());
+    Arc::new(environment)
 }
 
 pub(crate) fn environment_for(
@@ -267,8 +284,17 @@ fn list_name(key: &str) -> &str {
 
 #[salsa::tracked]
 fn environment(db: &dyn Db, module: Option<ModuleId>, test: bool) -> Arc<SpringEnvironment> {
-    let mut documents = documents(db, module, test);
     let overrides = workspace(db).spring_overrides(db);
+    Arc::new(resolve(db, module, test, overrides))
+}
+
+fn resolve(
+    db: &dyn Db,
+    module: Option<ModuleId>,
+    test: bool,
+    overrides: &[SpringOverride],
+) -> SpringEnvironment {
+    let mut documents = documents(db, module, test);
     let (profiles, profiles_from) = active_profiles(&documents, overrides);
 
     for doc in &mut documents {
@@ -441,5 +467,5 @@ fn environment(db: &dyn Db, module: Option<ModuleId>, test: bool) -> Arc<SpringE
         .map(|(i, property)| (canonical(&property.key), i))
         .collect();
     result.env_index = env_index(&result.index);
-    Arc::new(result)
+    result
 }

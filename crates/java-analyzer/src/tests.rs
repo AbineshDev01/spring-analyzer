@@ -119,6 +119,7 @@ impl Client {
             "java-analyzer/springBootMainClasses",
             "java-analyzer/junitTests",
             "java-analyzer/springEnvironment",
+            "java-analyzer/sqlDiagnostics",
             "java-analyzer/setSpringOverrides",
             "java-analyzer/springAopMarkers",
             "java-analyzer/springAopAdvised",
@@ -958,6 +959,104 @@ fn spring_environment_follows_active_profiles() {
         first.unwrap().ends_with("application-prod.properties"),
         "{targets}"
     );
+
+    // 指定的 profile 只管这一次请求，`prod` 仍是激活的
+    let mut values = |profiles: Value| {
+        let params = json!({"uri": java, "prefix": "app.url", "profiles": profiles});
+        let result = client.request_raw("java-analyzer/springEnvironment", params);
+        (
+            result["activeProfiles"].clone(),
+            result["profilesFrom"].clone(),
+            result["properties"][0]["value"].clone(),
+        )
+    };
+    let requested = json!("requested");
+    assert_eq!(
+        values(json!(["dev"])),
+        (json!(["dev"]), requested.clone(), json!("http://dev"))
+    );
+    assert_eq!(
+        values(json!([])),
+        (json!(["default"]), requested, json!("http://base"))
+    );
+    assert_eq!(
+        values(Value::Null),
+        (
+            json!(["prod"]),
+            json!("App: arguments"),
+            json!("https://prod")
+        )
+    );
+}
+
+#[test]
+fn sql_buffers_are_checked_against_the_live_schema_or_migrations() {
+    let pom = "<project><modelVersion>4.0.0</modelVersion><groupId>g</groupId>\
+        <artifactId>app</artifactId><version>1</version></project>";
+    let schema = ".java-analyzer/database/schema.sql";
+    let project = TempProject::new(&[
+        ("pom.xml", pom),
+        (
+            "src/main/java/demo/Main.java",
+            "package demo; class Main {}",
+        ),
+        // 不在 `db/migration` 里也按名字认得
+        (
+            "src/main/resources/sql/V1__init.sql",
+            "create table users (id bigint, name text);",
+        ),
+        (
+            "src/main/resources/application.properties",
+            "spring.flyway.locations=classpath:sql\n",
+        ),
+        (
+            schema,
+            "-- live schema: shop\ncreate table people (id bigint);\n",
+        ),
+    ]);
+    let mut client = Client::start_with_options(
+        &project.root,
+        json!({}),
+        json!({"maven": {"useCli": false}}),
+    );
+    let console = Url::from_file_path(project.path(".java-analyzer/database/console.sql")).unwrap();
+    let check = |client: &mut Client, text: &str| {
+        client.request_raw(
+            "java-analyzer/sqlDiagnostics",
+            json!({"uri": console, "text": text, "dialect": "postgresql"}),
+        )
+    };
+    let text = "select '𝄞', nmae from people;\nselct 1;";
+    let result = check(&mut client, text);
+    assert_eq!(result["schema"], json!({"kind": "live", "source": "shop"}));
+    let found = result["diagnostics"].as_array().unwrap();
+    assert_eq!(found.len(), 2, "{result}");
+    assert_eq!(found[0]["code"], "unknown-column");
+    // UTF-16：`𝄞` 占两个单位
+    assert_eq!(
+        found[0]["range"],
+        json!({"start": {"line": 0, "character": 13}, "end": {"line": 0, "character": 17}})
+    );
+    assert_eq!(found[1]["code"], "syntax-error");
+    assert_eq!(
+        found[1]["range"]["start"],
+        json!({"line": 1, "character": 0})
+    );
+
+    std::fs::remove_file(project.path(schema)).unwrap();
+    client.notify_raw(
+        "workspace/didChangeWatchedFiles",
+        json!({"changes": [{"uri": Url::from_file_path(project.path(schema)).unwrap(), "type": 3}]}),
+    );
+    let result = check(&mut client, "select nmae from users; select * from people;");
+    assert_eq!(result["schema"], json!({"kind": "migrations"}));
+    let codes: Vec<_> = result["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|found| found["code"].as_str().unwrap())
+        .collect();
+    assert_eq!(codes, ["unknown-column", "unknown-table"], "{result}");
 }
 
 #[test]

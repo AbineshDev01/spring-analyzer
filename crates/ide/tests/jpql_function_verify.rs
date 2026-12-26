@@ -199,6 +199,21 @@ const CASES: &[(&str, &str, Option<(&str, &str)>)] = &[
         None,
     ),
     (
+        "enum_names_are_strings",
+        "from User u where u.scope = 'PUBLIC' or 'PRIVATE' <> u.scope or u.scope in ('PUBLIC', 'PRIVATE')",
+        None,
+    ),
+    (
+        "enum_ordinals_are_numbers",
+        "from User u where u.scope between 0 and 1",
+        None,
+    ),
+    (
+        "enum_against_string_attribute",
+        "from User u where u.scope = u.name",
+        Some(("u.name", "cannot compare enum and string")),
+    ),
+    (
         "good_boolean_predicate",
         "from User u where (u.active) and u.id between 1 and 5",
         None,

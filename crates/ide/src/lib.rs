@@ -118,6 +118,7 @@ pub use crate::{
     highlight::{HlMods, HlRange, HlTag},
     hover::HoverResult,
     inlay_hints::{InlayHint, InlayKind},
+    java_query::{SqlDialect, SqlSchema},
     junit_tests::{JunitTestClass, JunitTestMethod},
     library::{locate_in_library_source, LibraryMember, LibraryMemberKind, LibrarySource},
     module_names::locate_module_declaration,
@@ -589,11 +590,23 @@ impl Analysis {
     }
 
     /// `path`（文件或模块目录）所属的应用按当前 profile 实际得到的配置：每个键谁赢、谁被盖住。
+    /// 给了 `profiles` 就当作激活的是这些，不影响别处。
     pub fn spring_environment(
         &self,
         path: &std::path::Path,
+        profiles: Option<&[String]>,
     ) -> Cancellable<Arc<SpringEnvironment>> {
-        self.with_db(|db| spring_env::environment_at(db, path))
+        self.with_db(|db| spring_env::environment_at(db, path, profiles))
+    }
+
+    /// `path` 这个 `.sql` 缓冲区的诊断，和表名列名对照的是什么。文本由客户端发来，不必在磁盘上。
+    pub fn sql_diagnostics(
+        &self,
+        path: &std::path::Path,
+        text: &str,
+        dialect: Option<SqlDialect>,
+    ) -> Cancellable<(SqlSchema, Vec<Diagnostic>)> {
+        self.with_db(|db| java_query::sql_diagnostics(db, path, text, dialect))
     }
 
     /// 测试源码根里的全部 JUnit 测试类（类 + 测试方法的位置）。neotest 适配器和

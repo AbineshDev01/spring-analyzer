@@ -1149,6 +1149,9 @@ pub struct SpringEnvironmentParams {
     /// 只要这个键和它下面的
     #[serde(default)]
     pub prefix: Option<String>,
+    /// 当作激活的正好是这些 profile（`profilesFrom` 是 `requested`），不影响其它功能
+    #[serde(default)]
+    pub profiles: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
@@ -1186,6 +1189,41 @@ pub struct SpringEnvironmentCandidate {
     /// `active`、`inactive`（缺 `profile`）、`shadowed`（同名文件在类路径前面）
     pub status: String,
     pub profile: Option<String>,
+}
+
+/// `java-analyzer/sqlDiagnostics`：一个 `.sql` 缓冲区的诊断。文本由客户端发来，服务器不留状态。
+pub enum SqlDiagnostics {}
+
+impl lsp_types::request::Request for SqlDiagnostics {
+    type Params = SqlDiagnosticsParams;
+    type Result = SqlDiagnosticsResult;
+    const METHOD: &'static str = "java-analyzer/sqlDiagnostics";
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct SqlDiagnosticsParams {
+    pub uri: lsp_types::Url,
+    pub text: String,
+    /// `postgresql`、`mysql`、`mariadb`、`h2`、`sqlite`、`sqlserver`、`oracle`；
+    /// 没有或不认识时看项目的数据源地址
+    #[serde(default)]
+    pub dialect: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct SqlDiagnosticsResult {
+    pub schema: SqlSchemaInfo,
+    pub diagnostics: Vec<lsp_types::Diagnostic>,
+}
+
+/// 表名列名对照的是什么。
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct SqlSchemaInfo {
+    /// `live`、`migrations`、`none`
+    pub kind: String,
+    /// 连接的数据源名
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
 }
 
 /// `java-analyzer/setSpringOverrides`（客户端通知）：启动应用时给的配置，优先级高的在前。

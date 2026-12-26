@@ -184,12 +184,14 @@ pub(super) fn properties(db: &dyn Db, ty: &Ty) -> BTreeMap<String, Ty> {
 }
 
 fn source_mapping(db: &dyn Db, class: ClassId) -> bool {
-    hir::class_source_file(db, class).is_some_and(|file| {
-        workspace(db)
-            .files(db)
-            .get(file.file_id(db))
-            .is_some_and(|entry| matches!(entry.kind, base_db::FileKind::Workspace { .. }))
-    })
+    hir::class_source_file(db, class).is_some_and(|file| in_workspace(db, file))
+}
+
+pub(super) fn in_workspace(db: &dyn Db, file: SourceFile) -> bool {
+    workspace(db)
+        .files(db)
+        .get(file.file_id(db))
+        .is_some_and(|entry| matches!(entry.kind, base_db::FileKind::Workspace { .. }))
 }
 
 fn association_target(db: &dyn Db, file: SourceFile, node: &syntax::SyntaxNode) -> Option<Ty> {

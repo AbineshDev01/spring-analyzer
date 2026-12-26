@@ -5,17 +5,24 @@ use std::{
     ops::Range,
 };
 
-use base_db::{workspace, Db, FileKind, SourceFile, SourceRootKind};
+use base_db::{workspace, Db, FileKind, ModuleId, SourceFile, SourceRootKind};
+use sqlparser::ast::Statement;
 use syntax::{
     ast::{self, AstNode},
-    SyntaxNode, TextRange, TextSize,
+    SyntaxNode,
 };
 
 use super::{
     lex,
     live::{definitions, is_live, live, same, variants, Live},
+    mapped::{has_argument, literal, plain, Mapped},
+    migrations::{self, Migrations},
     schema::{identifier, mapping},
+    sql_buffer::SqlSchema,
+    sql_names,
+    sql_parse::SqlDialect,
     sql_refs::{self, TableRef},
+    sql_split::{is_dml, split},
     Dialect,
 };
 use crate::{Diagnostic, DiagnosticCode, Severity};
@@ -71,7 +78,7 @@ fn system_table(table: &TableRef) -> bool {
         .contains(&name.as_str())
 }
 
-const PSEUDO_COLUMNS: &[&str] = &[
+pub(super) const PSEUDO_COLUMNS: &[&str] = &[
     "ctid",
     "xmin",
     "xmax",
@@ -88,6 +95,11 @@ const PSEUDO_COLUMNS: &[&str] = &[
     "nextval",
     "currval",
     "level",
+    "sysdate",
+    "systimestamp",
+    "uid",
+    "inserted",
+    "deleted",
 ];
 
 /// 迁移脚本和本文件里建的表：可能还没执行、或是临时表。
@@ -96,6 +108,10 @@ pub(super) struct Checker {
     /// 小写
     defined: HashSet<String>,
     scripts: Vec<std::sync::Arc<str>>,
+    /// 双引号里的一定是名字，不是字符串
+    pub quoted_names: bool,
+    /// 没有连接数据库，`live` 是从项目的迁移脚本里读的；这里是实体类等其它来源
+    migrations: Option<Migrations>,
 }
 
 impl Checker {
@@ -116,36 +132,107 @@ impl Checker {
         if test || datasource_urls(db).len() > 1 {
             return None;
         }
-        let live = live(db)?;
-        let scripts = workspace(db)
-            .resources(db)
-            .iter()
-            .filter(|resource| resource.name.ends_with(".sql") && !is_live(resource))
-            .map(|resource| resource.text.clone())
-            .collect::<Vec<_>>();
-        let mut defined = scripts
-            .iter()
-            .flat_map(|script| definitions(script))
-            .map(|(name, _)| name.to_lowercase())
-            .collect::<HashSet<_>>();
+        let module = crate::beans::location(db, file.file_id(db)).0;
+        let mut checker = Checker::load(db, module, project_dialect(db), None)?;
         for token in base_db::parse(db, file)
             .syntax_node()
             .descendants_with_tokens()
             .filter_map(|element| element.into_token())
         {
             if let Some((text, _)) = super::source::content(&token) {
-                defined.extend(
-                    definitions(text)
-                        .into_iter()
-                        .map(|(name, _)| name.to_lowercase()),
-                );
+                checker.define(text);
             }
         }
-        Some(Checker {
+        Some(checker)
+    }
+
+    /// `.sql` 缓冲区：客户端连接的就是实时结构的那个数据库，配置了几个数据源都可以检查。
+    /// 缓冲区里建的表也算有，它可能是还没保存的迁移脚本。
+    pub fn for_buffer(
+        db: &dyn Db,
+        path: &std::path::Path,
+        text: &str,
+        dialect: Option<SqlDialect>,
+    ) -> Option<Checker> {
+        let (module, test) = match workspace(db).project(db).module_at(path) {
+            Some((module, test)) => (Some(module), test),
+            None => (None, false),
+        };
+        if test
+            || path
+                .to_string_lossy()
+                .replace('\\', "/")
+                .contains("/src/test/")
+        {
+            return None;
+        }
+        let mut checker = Checker::load(db, module, dialect, Some(path))?;
+        checker.define(text);
+        // 只有 DDL 能说明一列存在，查询自己提到的不算
+        let script = split(text, dialect);
+        let ddl = script
+            .statements
+            .into_iter()
+            .map(|range| &script.text[range]);
+        checker.scripts.extend(
+            ddl.filter(|statement| !is_dml(statement))
+                .map(std::sync::Arc::from),
+        );
+        Some(checker)
+    }
+
+    pub fn schema(&self) -> SqlSchema {
+        match self.migrations {
+            Some(_) => SqlSchema::Migrations,
+            None => SqlSchema::Live(self.live.source.clone()),
+        }
+    }
+
+    fn define(&mut self, text: &str) {
+        let names = definitions(text).into_iter();
+        self.defined
+            .extend(names.map(|(name, _)| name.to_lowercase()));
+    }
+
+    fn load(
+        db: &dyn Db,
+        module: Option<ModuleId>,
+        dialect: Option<SqlDialect>,
+        buffer: Option<&std::path::Path>,
+    ) -> Option<Checker> {
+        let (live, migrations) = match live(db) {
+            Some(live) => (live, None),
+            None if datasource_urls(db).len() > 1 => return None,
+            None => {
+                let (live, migrations) = migrations::load(db, module)?;
+                (live, Some(migrations))
+            }
+        };
+        let scripts = workspace(db)
+            .resources(db)
+            .iter()
+            .filter(|resource| resource.name.ends_with(".sql") && !is_live(resource))
+            // 缓冲区在磁盘上的旧内容不算
+            .filter(|resource| {
+                buffer.is_none_or(|path| {
+                    path.file_name() != Some(resource.name.as_str().as_ref())
+                        || base_db::file_dir(&path.to_string_lossy()) != resource.dir
+                })
+            })
+            .map(|resource| resource.text.clone())
+            .collect::<Vec<_>>();
+        let mut checker = Checker {
             live,
-            defined,
-            scripts,
-        })
+            defined: HashSet::new(),
+            scripts: Vec::new(),
+            quoted_names: !matches!(dialect, None | Some(SqlDialect::MySql | SqlDialect::Sqlite)),
+            migrations,
+        };
+        for script in &scripts {
+            checker.define(script);
+        }
+        checker.scripts = scripts;
+        Some(checker)
     }
 
     fn known_table(&self, table: &TableRef) -> bool {
@@ -162,24 +249,39 @@ impl Checker {
             || variants(&table.name)
                 .iter()
                 .any(|name| self.defined.contains(name))
+            || self
+                .migrations
+                .as_ref()
+                .is_some_and(|migrations| migrations.has_table(&table.name))
     }
 
     /// 迁移脚本里和这张表一起出现过的词：可能是还没执行的新列。
-    fn pending_column(&self, table: &str, column: &str) -> bool {
-        self.scripts.iter().any(|script| {
-            let tokens = lex(script, Dialect::Sql);
-            tokens.split(|token| token.word == ";").any(|statement| {
-                let has = |name: &str| {
-                    statement
-                        .iter()
-                        .any(|token| !token.hidden && same(name, &identifier(token.word)))
-                };
-                has(table) && has(column)
+    pub fn pending_column(&self, table: &str, column: &str) -> bool {
+        let entity = self
+            .migrations
+            .as_ref()
+            .is_some_and(|migrations| migrations.has_column(table, column));
+        entity
+            || self.scripts.iter().any(|script| {
+                let tokens = lex(script, Dialect::Sql);
+                tokens.split(|token| token.word == ";").any(|statement| {
+                    let has = |name: &str| {
+                        statement
+                            .iter()
+                            .any(|token| !token.hidden && same(name, &identifier(token.word)))
+                    };
+                    has(table) && has(column)
+                })
             })
-        })
     }
 
     fn missing_table(&self, name: &str) -> String {
+        if self.migrations.is_some() {
+            return base_db::tr!(
+                "没有迁移脚本或实体类定义表 `{name}`",
+                "No migration or entity defines the table `{name}`"
+            );
+        }
         let source = &self.live.source;
         base_db::tr!(
             "连接的数据库 `{source}` 中没有表 `{name}`",
@@ -187,19 +289,43 @@ impl Checker {
         )
     }
 
-    fn missing_column(&self, table: &str, column: &str) -> String {
+    /// `tables` 是带反引号的表名，几张时用逗号隔开。
+    fn missing_column(&self, tables: &str, column: &str) -> String {
+        if self.migrations.is_some() {
+            return base_db::tr!(
+                "没有迁移脚本或实体类在表 {tables} 中定义列 `{column}`",
+                "No migration or entity defines the column `{column}` in table {tables}"
+            );
+        }
         let source = &self.live.source;
         base_db::tr!(
-            "连接的数据库 `{source}` 的表 `{table}` 中没有列 `{column}`",
-            "Table `{table}` in the connected database `{source}` has no column `{column}`"
+            "连接的数据库 `{source}` 的表 {tables} 中没有列 `{column}`",
+            "Table {tables} in the connected database `{source}` has no column `{column}`"
         )
     }
 
     /// 原生查询里的问题：位置是 `text` 里的字节范围。
-    pub fn query(&self, text: &str) -> Vec<(Range<usize>, DiagnosticCode, String)> {
+    pub fn query(
+        &self,
+        text: &str,
+        statements: &[Statement],
+    ) -> Vec<(Range<usize>, DiagnosticCode, String)> {
         let refs = sql_refs::refs(text);
         let mut problems = Vec::new();
-        for table in refs.tables.iter().filter(|table| !self.known_table(table)) {
+        // T-SQL 的 `update u set … from users u`：`u` 是后面的别名
+        let alias = |at: usize, table: &TableRef| {
+            table.schema.is_none()
+                && refs
+                    .bindings
+                    .iter()
+                    .any(|(name, other)| *other != Some(at) && *name == table.name.to_lowercase())
+        };
+        for (_, table) in refs
+            .tables
+            .iter()
+            .enumerate()
+            .filter(|(at, table)| !self.known_table(table) && !alias(*at, table))
+        {
             problems.push((
                 table.range.clone(),
                 DiagnosticCode::UnknownTable,
@@ -223,15 +349,24 @@ impl Checker {
             problems.push((
                 column.range.clone(),
                 DiagnosticCode::UnknownColumn,
-                self.missing_column(&table.name, &column.name),
+                self.missing_column(&format!("`{}`", table.name), &column.name),
             ));
         }
+        let bare = sql_names::unknown_columns(self, text, statements).into_iter();
+        problems.extend(bare.map(|(range, column, tables)| {
+            let message = self.missing_column(&tables, &column);
+            (range, DiagnosticCode::UnknownColumn, message)
+        }));
         problems
     }
 
     /// `@Table` / `@Column` / `@JoinColumn` 里写明的名字。
     pub fn mappings(&self, db: &dyn Db, file: SourceFile, root: &SyntaxNode) -> Vec<Diagnostic> {
         let mut diagnostics = Vec::new();
+        // 没有连接数据库时实体类自己就是定义
+        if self.migrations.is_some() {
+            return diagnostics;
+        }
         // 自定义的物理命名策略可能改写写明的名字
         let renamed = ide_db::spring::config_properties(db, None)
             .iter()
@@ -313,7 +448,7 @@ impl Checker {
                     report(
                         range,
                         DiagnosticCode::UnknownColumn,
-                        self.missing_column(&tables[0].name, &name),
+                        self.missing_column(&format!("`{}`", tables[0].name), &name),
                     );
                 }
             }
@@ -322,110 +457,23 @@ impl Checker {
     }
 }
 
-/// 一个 `@Entity` 类映射到哪张表。
-pub(super) struct Mapped {
-    pub schema: Option<String>,
-    pub table: String,
-    /// `@Table(name = "…")` 写明的名字和它的范围
-    pub explicit: Option<(String, TextRange)>,
-    /// 名字看不准（catalog、占位符、抽象类等）
-    unsure: bool,
-    /// 本类声明的列确实在这张表里（继承、`@SecondaryTable` 时说不准）
-    own_columns: bool,
-}
-
-impl Mapped {
-    pub fn of(db: &dyn Db, file: SourceFile, class: &ast::TypeDecl) -> Option<Mapped> {
-        let node = class.syntax();
-        let entity = mapping(db, file, node, "Entity")?;
-        let table = mapping(db, file, node, "Table");
-        let explicit = table.as_ref().and_then(|table| literal(table, "name"));
-        let schema = table.as_ref().and_then(|table| literal(table, "schema"));
-        let mut unsure = table.as_ref().is_some_and(|table| {
-            has_argument(table, "catalog")
-                || has_argument(table, "schema") && schema.is_none()
-                || has_argument(table, "name") && explicit.is_none()
-        });
-        unsure |= explicit.as_ref().is_some_and(|(name, _)| !plain(name));
-        let name = match (&explicit, literal(&entity, "name")) {
-            (Some((name, _)), _) => name.clone(),
-            (None, Some((name, _))) => name,
-            (None, None) => class.name()?.text().to_string(),
-        };
-        let id = hir::Semantics::new(db).class_of_decl(file, class)?;
-        unsure |= hir::class_data(db, id)
-            .is_none_or(|data| data.flags.contains(hir::Modifiers::ABSTRACT));
-        // 父类是实体时，默认的单表继承会把列放进父类的表
-        let inherits = hir::all_super_tys(db, &hir::Ty::class(id))
-            .iter()
-            .skip(1)
-            .any(|ty| match ty {
-                hir::Ty::Class(parent, _) => hir::class_data(db, *parent).is_none_or(|data| {
-                    data.annotations
-                        .iter()
-                        .any(|name| name.ends_with("persistence/Entity"))
-                }),
-                _ => true,
-            });
-        let secondary = ["SecondaryTable", "SecondaryTables"]
-            .iter()
-            .any(|kind| mapping(db, file, node, kind).is_some());
-        Some(Mapped {
-            schema: schema.map(|(schema, _)| schema),
-            table: name,
-            explicit,
-            unsure,
-            own_columns: !inherits && !secondary,
-        })
-    }
-}
-
-/// 写明的名字是不是一个普通的标识符。
-fn plain(name: &str) -> bool {
-    !name.is_empty() && name.chars().all(|ch| ch.is_alphanumeric() || ch == '_')
-}
-
-fn has_argument(annotation: &ast::Annotation, key: &str) -> bool {
-    annotation
-        .arg_list()
-        .into_iter()
-        .flat_map(|args| args.args())
-        .any(|arg| arg.name_ref().is_some_and(|name| name.text() == key))
-}
-
-/// 参数是单个字符串字面量时的值（去掉引号、反引号）和内容范围。
-pub(super) fn literal(annotation: &ast::Annotation, key: &str) -> Option<(String, TextRange)> {
-    let value = annotation
-        .arg_list()?
-        .args()
-        .find(|arg| arg.name_ref().is_some_and(|name| name.text() == key))?
-        .value_expr()?;
-    let ast::Expr::Literal(literal) = value else {
-        return None;
-    };
-    let token = literal.token()?;
-    let text = token.text().strip_prefix('"')?.strip_suffix('"')?;
-    let range = TextRange::at(
-        token.text_range().start() + TextSize::from(1),
-        TextSize::of(text),
-    );
-    let name = text
-        .trim_start_matches("\\\"")
-        .trim_end_matches("\\\"")
-        .trim_matches(['`', '[', ']']);
-    Some((name.to_owned(), range))
+/// 配置的数据源地址说明的方言：有看不出来的或互相不同的就是未知。
+pub(super) fn project_dialect(db: &dyn Db) -> Option<SqlDialect> {
+    let mut dialects = datasource_urls(db).into_iter().map(|url| {
+        // `jdbc:tc:postgresql:16:///`、`${DB_URL:jdbc:mysql://…}`
+        url.split(':')
+            .find_map(|part| SqlDialect::from_name(&part.to_lowercase()))
+    });
+    let first = dialects.next()??;
+    dialects
+        .all(|dialect| dialect == Some(first))
+        .then_some(first)
 }
 
 /// 配置里写的数据源地址（不算测试资源）。
 fn datasource_urls(db: &dyn Db) -> BTreeSet<String> {
-    ide_db::spring::visible_resources(db, None)
-        .iter()
-        .filter(|resource| !format!("{}/", resource.dir).contains("/src/test/"))
-        .flat_map(|resource| {
-            let mut properties = Vec::new();
-            ide_db::spring::parse_resource(resource, &mut properties);
-            properties
-        })
+    main_properties(db)
+        .into_iter()
         .filter(|property| {
             let key = property.key.to_lowercase();
             (key.contains("datasource") || key.contains("r2dbc"))
@@ -433,4 +481,16 @@ fn datasource_urls(db: &dyn Db) -> BTreeSet<String> {
         })
         .map(|property| property.value)
         .collect()
+}
+
+/// 不在测试资源里的全部配置。
+pub(super) fn main_properties(db: &dyn Db) -> Vec<ide_db::spring::ConfigProperty> {
+    let mut properties = Vec::new();
+    for resource in ide_db::spring::visible_resources(db, None)
+        .iter()
+        .filter(|resource| !format!("{}/", resource.dir).contains("/src/test/"))
+    {
+        ide_db::spring::parse_resource(resource, &mut properties);
+    }
+    properties
 }

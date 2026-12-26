@@ -235,9 +235,10 @@ pub fn load_spring_configs(module_roots: &[PathBuf]) -> Vec<LoadedFile> {
         for dir in ["src/main/resources", "src/test/resources", "config"] {
             let dir = root.join(dir);
             collect_configs(&dir, 0, &mut paths);
-            for subdir in ["db/migration", "db/changelog"] {
-                collect_sql(&dir.join(subdir), &mut paths);
-            }
+            // `spring.flyway.locations` 可以指向别的目录，脚本按 Flyway 的名字认
+            let mut scripts = Vec::new();
+            collect_sql(&dir, &mut scripts);
+            paths.extend(scripts.into_iter().filter(|path| is_migration(path)));
             if let Ok(entries) = std::fs::read_dir(&dir) {
                 paths.extend(
                     entries
@@ -320,9 +321,21 @@ fn is_sql_schema(path: &Path) -> bool {
             .file_stem()
             .and_then(|name| name.to_str())
             .is_some_and(|stem| stem == "schema" || stem.starts_with("schema-"))
-            || ["db/migration", "db/changelog"]
-                .iter()
-                .any(|dir| path.ancestors().any(|parent| parent.ends_with(dir))))
+            || is_migration(path))
+}
+
+/// `db/migration`、`db/changelog` 下的脚本，和别处的 Flyway 脚本（`V1__x.sql`、`R__x.sql`）。
+fn is_migration(path: &Path) -> bool {
+    let flyway = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| {
+            name.starts_with("R__") || name.starts_with('V') && name.contains("__")
+        });
+    flyway
+        || ["db/migration", "db/changelog"]
+            .iter()
+            .any(|dir| path.ancestors().any(|parent| parent.ends_with(dir)))
 }
 
 fn collect_configs(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
@@ -639,6 +652,19 @@ mod tests {
             .filter_map(|f| f.path.file_name().and_then(|n| n.to_str()))
             .collect();
         assert_eq!(names, ["lombok.config"]);
+    }
+
+    #[test]
+    fn flyway_scripts_are_known_by_name_anywhere() {
+        for (path, known) in [
+            ("/p/src/main/resources/sql/V1__init.sql", true),
+            ("/p/src/main/resources/sql/R__views.sql", true),
+            ("/p/src/main/resources/db/migration/any.sql", true),
+            ("/p/src/main/resources/data.sql", false),
+            ("/p/src/main/resources/sql/VIEWS.sql", false),
+        ] {
+            assert_eq!(is_resource_file(Path::new(path)), known, "{path}");
+        }
     }
 
     #[test]

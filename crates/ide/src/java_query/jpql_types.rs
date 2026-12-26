@@ -187,7 +187,9 @@ pub(super) fn comparison_problem(
             };
             for range in [right_range, upper] {
                 let bound = operands.scalar(db, range.clone(), params, false, &mut resolve);
-                if let Some(bound) = bound.filter(|&bound| bound != left) {
+                if let Some(bound) = bound
+                    .filter(|&bound| bound != left && !enum_literal(left, bound, tokens, &range))
+                {
                     return Some((
                         span(tokens, &range),
                         format!(
@@ -216,7 +218,10 @@ pub(super) fn comparison_problem(
             }
         }
         if let (Some(left), Some(right)) = (left, right) {
-            if left != right {
+            if left != right
+                && !enum_literal(left, right, tokens, &right_range)
+                && !enum_literal(right, left, tokens, &left_range)
+            {
                 return Some((
                     span(tokens, &right_range),
                     format!(
@@ -229,6 +234,21 @@ pub(super) fn comparison_problem(
         }
     }
     None
+}
+
+/// Hibernate 允许 `@Enumerated(STRING)` 的属性和 `'ACTIVE'` 比，按序号存的和数字比。
+fn enum_literal(
+    attribute: Scalar,
+    literal: Scalar,
+    tokens: &[Token<'_>],
+    range: &Range<usize>,
+) -> bool {
+    attribute == Scalar::Enum
+        && matches!(literal, Scalar::String | Scalar::Number)
+        && range.len() == 1
+        && tokens[range.start]
+            .word
+            .starts_with(|first: char| first == '\'' || first.is_ascii_digit())
 }
 
 fn word_is(tokens: &[Token<'_>], index: usize, word: &str) -> bool {
@@ -269,7 +289,7 @@ fn list_problem(
                     "IN requires a collection or array expression outside parentheses".into(),
                 ));
             }
-            if left != right {
+            if left != right && !enum_literal(left, right, tokens, &range) {
                 return Some((
                     span(tokens, &range),
                     format!("IN expects {} values; found {}", left.name(), right.name()),

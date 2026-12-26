@@ -1448,7 +1448,9 @@ pub fn spring_environment(
     params: lsp_ext::SpringEnvironmentParams,
 ) -> anyhow::Result<lsp_ext::SpringEnvironmentResult> {
     let path = proto::url_to_path(&params.uri)?;
-    let env = snap.analysis.spring_environment(&path)?;
+    let env = snap
+        .analysis
+        .spring_environment(&path, params.profiles.as_deref())?;
     let prefix = params.prefix.as_deref().map(ide::canonical_key);
     let wanted = |key: &str| {
         prefix.as_deref().is_none_or(|prefix| {
@@ -1513,6 +1515,37 @@ pub fn spring_environment(
         },
         imports: env.imports.clone(),
         properties,
+    })
+}
+
+pub fn sql_diagnostics(
+    snap: Snapshot,
+    params: lsp_ext::SqlDiagnosticsParams,
+) -> anyhow::Result<lsp_ext::SqlDiagnosticsResult> {
+    // 还没保存的缓冲区可以没有路径
+    let path = proto::url_to_path(&params.uri).unwrap_or_default();
+    let dialect = params
+        .dialect
+        .as_deref()
+        .and_then(ide::SqlDialect::from_name);
+    let (schema, diagnostics) = snap
+        .analysis
+        .sql_diagnostics(&path, &params.text, dialect)?;
+    let doc = proto::Doc::new(params.text.into(), snap.config.encoding);
+    let (kind, source) = match schema {
+        ide::SqlSchema::Live(source) => ("live", (!source.is_empty()).then_some(source)),
+        ide::SqlSchema::Migrations => ("migrations", None),
+        ide::SqlSchema::None => ("none", None),
+    };
+    Ok(lsp_ext::SqlDiagnosticsResult {
+        schema: lsp_ext::SqlSchemaInfo {
+            kind: kind.to_owned(),
+            source,
+        },
+        diagnostics: diagnostics
+            .iter()
+            .map(|diagnostic| proto::diagnostic(&doc, diagnostic))
+            .collect(),
     })
 }
 

@@ -38,7 +38,7 @@ package jakarta.persistence; public @interface MappedSuperclass {}
 package org.springframework.data.jpa.repository; public @interface Query { String value(); boolean nativeQuery() default false; }
 ";
 
-fn setup(java: &str, resources: &[(&str, &str)]) -> (Fixture, FileId) {
+pub(super) fn setup(java: &str, resources: &[(&str, &str)]) -> (Fixture, FileId) {
     let mut fx = fixture(&format!("//- /app/Repo.java\n{java}\n{STUBS}"));
     let file = fx.files[0].file_id;
     let resources = resources

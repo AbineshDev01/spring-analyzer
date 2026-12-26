@@ -12,8 +12,9 @@ use syntax::{
 };
 
 use super::{
-    diagnostics::{sql_problem, static_sql_text},
+    diagnostics::static_sql_text,
     source::{call_dialect, content, variable_value},
+    sql_parse::sql_problem,
 };
 use crate::{
     CompletionConfig, CompletionItem, CompletionItemKind, CompletionList, Diagnostic,

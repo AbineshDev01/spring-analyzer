@@ -2,17 +2,12 @@ use std::{collections::HashSet, ops::Range};
 
 use base_db::{Db, SourceFile};
 use hir::{Constant, Semantics};
-use sqlparser::{
-    dialect::{GenericDialect, MsSqlDialect, MySqlDialect, PostgreSqlDialect},
-    parser::{Parser, ParserError},
-    tokenizer::{Location, Token, Tokenizer},
-};
 use syntax::{
     ast::{self, AstNode},
     SyntaxKind, TextRange, TextSize,
 };
 
-use super::{jpql, lex, live_check, source, Dialect};
+use super::{jpql, lex, live_check, source, sql_parse, Dialect};
 use crate::spring_spel::JavaStringSource;
 use crate::{Diagnostic, DiagnosticCode, Severity};
 
@@ -82,22 +77,33 @@ pub(crate) fn diagnostics(db: &dyn Db, file: SourceFile) -> Vec<Diagnostic> {
                     .unwrap_or_else(|| expr.syntax().text_range())
             };
             let (problem, message, prefix) = if dialect == Dialect::Sql {
-                let Some((span, message)) = sql_problem(&text) else {
-                    for (span, code, message) in checker()?.query(&text) {
-                        let range = range_of(&span, text.len());
-                        if reported_sql.insert((range, message.clone())) {
-                            diagnostics.push(Diagnostic {
-                                range,
-                                message: format!("SQL: {message}"),
-                                severity: Severity::Warning,
-                                code,
-                                unused: false,
-                            });
+                match sql_parse::parse(&text, None, 1024) {
+                    Err(Some((span, message))) => (span, message, "SQL"),
+                    Err(None) => return None,
+                    Ok(statements) => {
+                        for (span, code, message) in checker()?.query(&text, &statements) {
+                            let range = range_of(&span, text.len());
+                            if reported_sql.insert((range, message.clone())) {
+                                diagnostics.push(Diagnostic {
+                                    range,
+                                    message: format!("SQL: {message}"),
+                                    severity: Severity::Warning,
+                                    code,
+                                    unused: false,
+                                });
+                            }
                         }
+                        // Spring Data JPA 的 `@Query` / `@NativeQuery`：参数只能来自方法
+                        let repository = annotation.filter(|annotation| {
+                            source::annotation_name(db, file, annotation).is_some_and(|name| {
+                                name.starts_with("org/springframework/data/jpa/repository/")
+                            })
+                        })?;
+                        let declared = source::query_params(db, file, Some(repository));
+                        let (span, message) = sql_parse::undeclared_param(&text, &declared)?;
+                        (span, message, "SQL")
                     }
-                    return None;
-                };
-                (span, message, "SQL")
+                }
             } else {
                 let repository = annotation.filter(|annotation| {
                     source::annotation_name(db, file, annotation).as_deref()
@@ -355,139 +361,4 @@ impl StaticQuery {
         }
         false
     }
-}
-
-pub(super) fn sql_problem(text: &str) -> Option<(Range<usize>, String)> {
-    if text.len() > 32 * 1024 || text.contains("#{") || text.contains("${") {
-        return None;
-    }
-    let mut first_error = None;
-    // Native statements use the application's database dialect, which may be unknown.
-    for dialect in [
-        &GenericDialect {} as &dyn sqlparser::dialect::Dialect,
-        &PostgreSqlDialect {},
-        &MySqlDialect {},
-        &MsSqlDialect {},
-    ] {
-        let problem = match Tokenizer::new(dialect, text).tokenize_with_location() {
-            Err(error) => (error.location, error.message, None),
-            Ok(tokens) => {
-                if tokens.len() > 1024 {
-                    return None;
-                }
-                if let Some((location, message, span)) = misplaced_keyword(&tokens) {
-                    first_error.get_or_insert((location, message, Some(span)));
-                    continue;
-                }
-                let mut parser = Parser::new(dialect)
-                    .with_recursion_limit(32)
-                    .with_tokens_with_locations(tokens.clone());
-                let message = match parser.parse_statements() {
-                    Ok(_) | Err(ParserError::RecursionLimitExceeded) => return None,
-                    Err(
-                        ParserError::ParserError(message) | ParserError::TokenizerError(message),
-                    ) => message,
-                };
-                let (short, location) = message
-                    .rsplit_once(" at Line: ")
-                    .and_then(|(short, position)| {
-                        let (line, column) = position.split_once(", Column: ")?;
-                        Some((
-                            short,
-                            Location::new(line.parse().ok()?, column.parse().ok()?),
-                        ))
-                    })
-                    .unwrap_or((&message, Location::empty()));
-                let mut significant = tokens
-                    .into_iter()
-                    .filter(|token| !matches!(token.token, Token::Whitespace(_) | Token::EOF));
-                let span = if location == Location::empty() {
-                    significant.next_back().map(|token| token.span)
-                } else {
-                    significant
-                        .find(|token| token.span.start == location)
-                        .map(|token| token.span)
-                };
-                (location, short.to_owned(), span)
-            }
-        };
-        first_error.get_or_insert(problem);
-    }
-    let (location, message, span) = first_error?;
-    let offset = |location: Location| {
-        let line = usize::try_from(location.line.checked_sub(1)?).ok()?;
-        let start = if line == 0 {
-            0
-        } else {
-            text.match_indices('\n').nth(line - 1)?.0 + 1
-        };
-        let rest = text[start..].split('\n').next()?;
-        let column = usize::try_from(location.column.checked_sub(1)?).ok()?;
-        Some(
-            start
-                + rest
-                    .char_indices()
-                    .nth(column)
-                    .map_or(rest.len(), |(offset, _)| offset),
-        )
-    };
-    let range = span
-        .and_then(|span| {
-            let (start, end) = (offset(span.start)?, offset(span.end)?);
-            (start < end).then_some(start..end)
-        })
-        .or_else(|| {
-            let start = offset(location)?;
-            let end = start + text[start..].chars().next()?.len_utf8();
-            Some(start..end)
-        })
-        .unwrap_or(0..text.len());
-    Some((range, message))
-}
-
-fn misplaced_keyword(
-    tokens: &[sqlparser::tokenizer::TokenWithSpan],
-) -> Option<(Location, String, sqlparser::tokenizer::Span)> {
-    use sqlparser::keywords::Keyword;
-
-    let mut previous = Keyword::NoKeyword;
-    for token in tokens {
-        let keyword = match &token.token {
-            Token::Whitespace(_) => continue,
-            Token::Word(word) if word.quote_style.is_none() => word.keyword,
-            _ => Keyword::NoKeyword,
-        };
-        let expected = match (previous, keyword) {
-            (
-                Keyword::FROM | Keyword::JOIN,
-                Keyword::WHERE
-                | Keyword::GROUP
-                | Keyword::ORDER
-                | Keyword::HAVING
-                | Keyword::JOIN
-                | Keyword::UNION
-                | Keyword::ON,
-            ) => "a table or subquery",
-            (
-                Keyword::WHERE | Keyword::HAVING | Keyword::AND | Keyword::OR,
-                Keyword::AND
-                | Keyword::OR
-                | Keyword::WHERE
-                | Keyword::HAVING
-                | Keyword::GROUP
-                | Keyword::ORDER
-                | Keyword::UNION,
-            ) => "a predicate",
-            _ => {
-                previous = keyword;
-                continue;
-            }
-        };
-        return Some((
-            token.span.start,
-            format!("Expected {expected}, found {}", token.token),
-            token.span,
-        ));
-    }
-    None
 }

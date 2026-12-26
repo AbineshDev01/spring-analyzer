@@ -10,6 +10,7 @@ use super::{
 };
 use base_db::{workspace, Db, ResourceFile};
 
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Column {
     pub name: String,
     pub ty: String,
@@ -17,12 +18,14 @@ pub(super) struct Column {
     pub primary_key: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Table {
     pub schema: Option<String>,
     pub name: String,
     pub columns: Vec<Column>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Live {
     /// 数据源名（首行 `-- live schema: <名字>`）
     pub source: String,
@@ -54,7 +57,7 @@ pub(super) fn live(db: &dyn Db) -> Option<Live> {
     (!live.tables.is_empty()).then_some(live)
 }
 
-fn parse(text: &str) -> Vec<Table> {
+pub(super) fn parse(text: &str) -> Vec<Table> {
     let tokens = lex(text, Dialect::Sql)
         .into_iter()
         .filter(|token| !token.hidden || token.word.starts_with('\''))
@@ -191,7 +194,13 @@ pub(super) fn definitions(text: &str) -> Vec<(String, Range<usize>)> {
         let creates =
             any(at, &["table", "view", "synonym"]) && (statement..at).any(|i| any(i, &["create"]));
         let renames = any(at, &["to"]) && (statement..at).any(|i| any(i, &["rename"]));
-        if !(creates || renames) {
+        // `select … into 新表 from …`
+        let selects = any(at, &["into"])
+            && !any(
+                at.wrapping_sub(1),
+                &["insert", "ignore", "replace", "merge", "overwrite"],
+            );
+        if !(creates || renames || selects) {
             continue;
         }
         let mut next = at + 1;

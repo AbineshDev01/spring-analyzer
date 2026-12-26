@@ -10,7 +10,7 @@ use syntax::{
 use super::{
     lex,
     live::{self, same, Column, Table},
-    live_check::{literal, Mapped},
+    mapped::{literal, Mapped},
     schema::{file_entities, identifier, mapping},
     source,
     sql_refs::{self, is_word},

@@ -10,14 +10,26 @@ mod live_check;
 mod live_ide;
 #[cfg(test)]
 mod live_tests;
+mod mapped;
+mod migrations;
 mod schema;
 mod source;
+mod sql_buffer;
+mod sql_gaps;
+mod sql_names;
+mod sql_parse;
 mod sql_refs;
+mod sql_split;
+#[cfg(test)]
+mod sql_tests;
 mod unbound;
 
 pub(crate) use diagnostics::diagnostics;
 pub(crate) use highlight::highlight;
 pub(crate) use live_ide::{goto_definition, hover};
+pub(crate) use sql_buffer::sql_diagnostics;
+pub use sql_buffer::SqlSchema;
+pub use sql_parse::SqlDialect;
 
 use std::collections::BTreeMap;
 

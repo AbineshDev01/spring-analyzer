@@ -12,8 +12,9 @@ use super::{
         is_map_factory, jdbc_positional_binding_warning, query_parameters, receiver_has_type,
         Parameter, DATABASE_CLIENT, JDBC_CLIENT, NAMED_JDBC, SQL_PARAMS,
     },
-    diagnostics::{sql_problem, static_sql_text},
+    diagnostics::static_sql_text,
     source::{call_dialect, constant, variable_value},
+    sql_parse::sql_problem,
     Dialect,
 };
 use crate::{Diagnostic, DiagnosticCode, Severity};

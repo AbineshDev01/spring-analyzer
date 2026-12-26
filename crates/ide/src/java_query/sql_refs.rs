@@ -233,6 +233,8 @@ pub(super) fn refs(text: &str) -> Refs {
             };
             refs.bindings.push((name.to_lowercase(), index));
             if let Some(alias) = alias_at(next) {
+                // `users u(a, b)`：列改了名
+                let index = index.filter(|_| into || word(alias + 1) != "(");
                 refs.bindings
                     .push((identifier(word(alias)).to_lowercase(), index));
                 next = alias + 1;

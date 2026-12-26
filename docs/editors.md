@@ -545,8 +545,32 @@ where `uri` is any file of the application or its module directory and `prefix` 
   `status` is `active`, `inactive` (needs `profile`) or `shadowed` (a module earlier on the
   class path has a file of the same name).
 - `profilesFrom` is null when nothing sets a profile and Spring uses `default`.
+- Optional `"profiles": ["prod"]` answers as if exactly those were `spring.profiles.active`,
+  above every other source; `profilesFrom` is then `"requested"`. It affects this request only.
 - Values are sent as they are. Do not show those marked `secret` without asking.
 - `imports` lists `spring.config.import` targets, which are not read.
+
+### `java-analyzer/sqlDiagnostics`
+
+Check a `.sql` buffer. The text comes with the request and is not remembered; send the
+request again after the buffer or the schema changes. See [database.md](database.md) for
+what is checked.
+
+```jsonc
+// Params
+{ "uri": "file:///…/.java-analyzer/database/console.sql", "text": "selct 1;", "dialect": "postgresql" }
+// Result
+{
+  "schema": { "kind": "live", "source": "shop" },
+  "diagnostics": [ /* LSP diagnostics: syntax-error, unknown-table, unknown-column */ ]
+}
+```
+
+- `dialect` is optional: `postgresql`, `mysql`, `mariadb`, `h2`, `sqlite`, `sqlserver` or
+  `oracle`. Without it the project's datasource URL decides; if that is missing too, SQL that
+  any of these databases accepts is fine.
+- `schema.kind` says what names were checked against: `live` (the connected database, `source`
+  is its data source name), `migrations` (the project's scripts and entities) or `none`.
 
 ### `java-analyzer/setSpringOverrides`
 
