@@ -275,3 +275,38 @@ class Dog extends Middle {
         "{error:?}"
     );
 }
+
+#[test]
+fn a_final_field_assigned_in_the_constructor_stays() {
+    let fx = fixture(
+        r#"
+class Base {
+}
+class Mid extends Base {
+    private final String name;
+    private final int size = 1;
+    Mid(String name) { this.name = name; }
+    String greet() { return "hi " + name; }
+    int size() { return size; }
+}
+class Leaf extends Mid {
+    Leaf() { super(""); }
+}
+"#,
+    );
+    let at = position_with(&fx, "Mid");
+    let choice = |id: &str| crate::HierarchyChoice {
+        id: id.to_owned(),
+        make_abstract: false,
+    };
+    // 方法用到它时一起上移，同样不行
+    let error =
+        crate::hierarchy_refactor::pull_up_edit(&fx.db, at, "Base", &[choice("method:greet()")])
+            .unwrap_err();
+    assert!(error[0].contains("`name`"), "{error:?}");
+    crate::hierarchy_refactor::pull_up_edit(&fx.db, at, "Base", &[choice("method:size()")])
+        .unwrap();
+    let error =
+        crate::hierarchy_refactor::push_down_edit(&fx.db, at, &[choice("field:name")]).unwrap_err();
+    assert!(error[0].contains("`name`"), "{error:?}");
+}
