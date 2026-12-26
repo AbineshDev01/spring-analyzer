@@ -118,7 +118,7 @@ public @interface ConditionalOnProperty {
 //? def lookalike -> none
 //? def val -> secdef
 //? def env -> secdef
-//? hover mode ~ "app.mode = fast"
+//? hover mode ~ "**实际的值：** `fast`"
 //? refs secdef = name value val env
 //? refs modedef = mode dotted
 //? refs featuredef = relaxed

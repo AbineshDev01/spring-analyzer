@@ -76,8 +76,8 @@ probe:
 //? def port -> portdef
 //? def env -> namedef
 //? def relaxed -> hostdef
-//? hover port ~ "server.port = 8080"
-//? hover message ~ "probe.message = hello # world"
+//? hover port ~ "**实际的值：** `8080`"
+//? hover message ~ "**实际的值：** `hello # world`"
 //? diag unresolved-config-property missing
 //? diag unresolved-config-property nested
 //? diag only unresolved-config-property
