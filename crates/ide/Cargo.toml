@@ -17,6 +17,7 @@ memchr.workspace = true
 rayon.workspace = true
 rustc-hash.workspace = true
 salsa.workspace = true
+serde_json.workspace = true
 smol_str.workspace = true
 sqlparser = { version = "=0.61.0", default-features = false, features = ["std", "visitor"] }
 syntax.workspace = true

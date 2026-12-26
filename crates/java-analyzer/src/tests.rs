@@ -119,6 +119,7 @@ impl Client {
             "java-analyzer/springBootMainClasses",
             "java-analyzer/junitTests",
             "java-analyzer/springEnvironment",
+            "java-analyzer/springEndpoints",
             "java-analyzer/sqlDiagnostics",
             "java-analyzer/setSpringOverrides",
             "java-analyzer/springAopMarkers",
@@ -819,6 +820,86 @@ fn closed_files_are_decoded_with_the_module_encoding() {
 /// （这里用独立的本地仓库装一个空 jar，不碰 `~/.m2`）的主源码根里的主类。测试源码根和
 /// 没有 Boot 依赖的模块不算；`@SpringBootApplication` 的排前面。请求在导入完成前就发出：
 /// 服务器等导入完再回复，不返回空结果。
+/// 端点的路径和前缀按激活的 profile 代入；给了文件就只要它的，没保存的内容也算。
+#[test]
+fn spring_endpoints_resolve_configuration() {
+    let pom = "<project><modelVersion>4.0.0</modelVersion><groupId>g</groupId>\
+        <artifactId>app</artifactId><version>1</version></project>";
+    let users = "package demo;\n\n\
+        @RestController\n\
+        class UserController {\n\
+        \x20   @PostMapping(\"${app.api}/users/{id}\")\n\
+        \x20   void update(@PathVariable long id, @RequestBody UserRequest body) {}\n\
+        }\n\
+        record UserRequest(String zipCode, int age, boolean active) {}\n";
+    let project = TempProject::new(&[
+        ("pom.xml", pom),
+        ("src/main/java/demo/UserController.java", users),
+        (
+            "src/main/java/demo/Ping.java",
+            "package demo;\n@RestController class Ping { @GetMapping(\"/ping\") void ping() {} }\n",
+        ),
+        (
+            "src/main/resources/application.yml",
+            "spring:\n  profiles:\n    active: dev\n  jackson:\n    property-naming-strategy: SNAKE_CASE\n\
+             server:\n  servlet:\n    context-path: /base\napp:\n  api: /v1\n",
+        ),
+        (
+            "src/main/resources/application-dev.yml",
+            "app:\n  api: /dev/\nserver:\n  servlet:\n    context-path: /dev-base\n",
+        ),
+    ]);
+    let mut client = Client::start_with_options(
+        &project.root,
+        json!({}),
+        json!({"maven": {"useCli": false}}),
+    );
+    let uri = Url::from_file_path(project.path("src/main/java/demo/UserController.java")).unwrap();
+    // 这个请求等导入完成才回答
+    let result = client.request_raw("java-analyzer/springEndpoints", json!({}));
+    let handlers = |result: &Value| -> Vec<String> {
+        let endpoints = result["endpoints"].as_array().unwrap().iter();
+        endpoints
+            .map(|e| e["handler"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    assert_eq!(handlers(&result), ["UserController.update", "Ping.ping"]);
+    let module = Url::from_file_path(&project.root).unwrap();
+    let name = json!({"start": {"line": 5, "character": 9}, "end": {"line": 5, "character": 15}});
+    let expected = json!({
+        "methods": ["POST"],
+        "path": "/dev/users/{id}",
+        "location": {"uri": uri, "range": name},
+        "range": {"start": {"line": 4, "character": 4}, "end": {"line": 5, "character": 72}},
+        "handler": "UserController.update",
+        "module": module,
+        "basePath": "/dev-base",
+        "consumes": [],
+        "produces": [],
+        "parameters": [
+            {"in": "path", "name": "id", "type": "long", "required": true, "example": "1"},
+        ],
+        "body": {
+            "type": "UserRequest",
+            "required": true,
+            "contentType": "application/json",
+            "example": {"zip_code": "string", "age": 1, "active": true},
+            "exampleText": "{\n  \"zip_code\": \"string\",\n  \"age\": 1,\n  \"active\": true\n}",
+        },
+    });
+    // 比较文本：示例里属性的顺序也要对
+    assert_eq!(result["endpoints"][0].to_string(), expected.to_string());
+
+    let edited = users.replace("void update", "void unsaved");
+    client.notify_raw(
+        "textDocument/didOpen",
+        json!({"textDocument": {"uri": uri, "languageId": "java", "version": 1, "text": edited}}),
+    );
+    let params = json!({"textDocument": {"uri": uri}});
+    let result = client.request_raw("java-analyzer/springEndpoints", params);
+    assert_eq!(handlers(&result), ["UserController.unsaved"]);
+}
+
 /// 同一个键在几个 profile 里都有值、同一个接口有几个 Bean：悬停、跳转和请求按激活的 profile 走，
 /// 客户端给了启动配置就跟着变。
 #[test]

@@ -51,7 +51,8 @@ rowan = "0.16"
 rustc-hash = "2"
 salsa = "0.23"
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+# preserve_order：springEndpoints 的示例 JSON 按声明顺序给出属性
+serde_json = { version = "1", features = ["preserve_order"] }
 smol_str = "0.3"
 text-size = "1.1"
 toml = "0.8"

@@ -596,6 +596,7 @@ impl GlobalState {
                 || request.method == lsp_ext::SpringBootMainClasses::METHOD
                 || request.method == lsp_ext::JunitTests::METHOD
                 || request.method == lsp_ext::SpringEnvironment::METHOD
+                || request.method == lsp_ext::SpringEndpoints::METHOD
                 || request.method == lsp_ext::SqlDiagnostics::METHOD
                 || request.method == lsp_ext::SpringAopMarkers::METHOD
                 || request.method == lsp_ext::SpringAopAdvised::METHOD
@@ -806,6 +807,7 @@ impl GlobalState {
             )
             .on::<lsp_ext::JunitTests>(Tier::Background, handlers::junit_tests)
             .on::<lsp_ext::SpringEnvironment>(Tier::Normal, handlers::spring_environment)
+            .on::<lsp_ext::SpringEndpoints>(Tier::Background, handlers::spring_endpoints)
             .on::<lsp_ext::SqlDiagnostics>(Tier::Normal, handlers::sql_diagnostics)
             .on::<lsp_ext::SpringAopMarkers>(Tier::Background, handlers::spring_aop_markers)
             .on::<lsp_ext::SpringAopAdvised>(Tier::Background, handlers::spring_aop_advised)

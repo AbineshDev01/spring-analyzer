@@ -1518,6 +1518,65 @@ pub fn spring_environment(
     })
 }
 
+pub fn spring_endpoints(
+    snap: Snapshot,
+    params: lsp_ext::SpringEndpointsParams,
+) -> anyhow::Result<lsp_ext::SpringEndpointsResult> {
+    let file = params
+        .text_document
+        .map(|document| snap.file_id(&document.uri))
+        .transpose()?;
+    let found = snap.analysis.http_endpoints(file)?;
+    let mut docs: TargetDocs = Default::default();
+    let mut endpoints = Vec::with_capacity(found.len());
+    for endpoint in found {
+        let file_id = endpoint.file_id;
+        let (Some(location), Some(whole)) = (
+            target_location(&snap, &mut docs, file_id, endpoint.name_range)?,
+            target_location(&snap, &mut docs, file_id, endpoint.range)?,
+        ) else {
+            continue;
+        };
+        // 不属于任何模块的散落文件：它所在的目录
+        let module = match &endpoint.module_root {
+            Some(root) => proto::path_to_url(root)?,
+            None => location.uri.join(".")?,
+        };
+        endpoints.push(lsp_ext::SpringEndpoint {
+            methods: endpoint.methods,
+            path: endpoint.path,
+            location,
+            range: whole.range,
+            handler: endpoint.handler,
+            module,
+            base_path: endpoint.base_path,
+            consumes: endpoint.consumes,
+            produces: endpoint.produces,
+            secured: endpoint.secured,
+            parameters: endpoint
+                .parameters
+                .into_iter()
+                .map(|parameter| lsp_ext::SpringEndpointParameter {
+                    place: parameter.place.to_owned(),
+                    name: parameter.name,
+                    ty: parameter.ty,
+                    required: parameter.required,
+                    default: parameter.default,
+                    example: parameter.example,
+                })
+                .collect(),
+            body: endpoint.body.map(|body| lsp_ext::SpringEndpointBody {
+                ty: body.ty,
+                required: body.required,
+                content_type: body.content_type,
+                example_text: format!("{:#}", body.example),
+                example: body.example,
+            }),
+        });
+    }
+    Ok(lsp_ext::SpringEndpointsResult { endpoints })
+}
+
 pub fn sql_diagnostics(
     snap: Snapshot,
     params: lsp_ext::SqlDiagnosticsParams,

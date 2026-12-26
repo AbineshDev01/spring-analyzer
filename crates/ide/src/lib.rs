@@ -27,6 +27,7 @@ mod hierarchy_refactor;
 mod hierarchy_refactor_tests;
 mod highlight;
 mod hover;
+mod http_endpoints;
 #[cfg(test)]
 mod incremental_tests;
 mod inlay_hints;
@@ -117,6 +118,7 @@ pub use crate::{
     },
     highlight::{HlMods, HlRange, HlTag},
     hover::HoverResult,
+    http_endpoints::{EndpointBody, EndpointParameter, HttpEndpoint},
     inlay_hints::{InlayHint, InlayKind},
     java_query::{SqlDialect, SqlSchema},
     junit_tests::{JunitTestClass, JunitTestMethod},
@@ -597,6 +599,12 @@ impl Analysis {
         profiles: Option<&[String]>,
     ) -> Cancellable<Arc<SpringEnvironment>> {
         self.with_db(|db| spring_env::environment_at(db, path, profiles))
+    }
+
+    /// Spring 控制器的全部 HTTP 端点和调用它们需要的参数、示例请求体；给了 `file` 就只要那个
+    /// 文件里的。
+    pub fn http_endpoints(&self, file: Option<FileId>) -> Cancellable<Vec<HttpEndpoint>> {
+        self.with_db(|db| http_endpoints::http_endpoints(db, file))
     }
 
     /// `path` 这个 `.sql` 缓冲区的诊断，和表名列名对照的是什么。文本由客户端发来，不必在磁盘上。

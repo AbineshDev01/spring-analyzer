@@ -663,7 +663,7 @@ fn literal_inner(token: &SyntaxToken) -> Option<&str> {
 
 /// URI 模板里的变量（`UriTemplate.TemplateInfo.parse` / `AntPathMatcher` /
 /// `PathPattern` 的移植）：名字、在文本里的起止。正则里的花括号按层级配对跳过。
-fn template_vars(text: &str) -> Vec<(String, usize, usize)> {
+pub(crate) fn template_vars(text: &str) -> Vec<(String, usize, usize)> {
     let mut result = Vec::new();
     let mut level = 0usize;
     let mut start = 0;

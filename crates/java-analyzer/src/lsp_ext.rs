@@ -1191,6 +1191,79 @@ pub struct SpringEnvironmentCandidate {
     pub profile: Option<String>,
 }
 
+/// `java-analyzer/springEndpoints`：Spring 控制器的全部 HTTP 端点，带上调用它们需要的参数和
+/// 示例请求体。
+pub enum SpringEndpoints {}
+
+impl lsp_types::request::Request for SpringEndpoints {
+    type Params = SpringEndpointsParams;
+    type Result = SpringEndpointsResult;
+    const METHOD: &'static str = "java-analyzer/springEndpoints";
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpringEndpointsParams {
+    /// 只要这个文件里的；没有时是整个工作区
+    #[serde(default)]
+    pub text_document: Option<lsp_types::TextDocumentIdentifier>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct SpringEndpointsResult {
+    pub endpoints: Vec<SpringEndpoint>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpringEndpoint {
+    /// 空：任何方法
+    pub methods: Vec<String>,
+    /// 不含 `basePath`；路径变量写作 `{name}`
+    pub path: String,
+    /// 处理方法的名字
+    pub location: lsp_types::Location,
+    /// 整个处理方法，包括注解
+    pub range: lsp_types::Range,
+    pub handler: String,
+    /// 模块根目录
+    pub module: lsp_types::Url,
+    pub base_path: String,
+    pub consumes: Vec<String>,
+    pub produces: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secured: Option<String>,
+    pub parameters: Vec<SpringEndpointParameter>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<SpringEndpointBody>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct SpringEndpointParameter {
+    /// `path`、`query`、`header`、`cookie`、`form`、`part`
+    #[serde(rename = "in")]
+    pub place: String,
+    pub name: String,
+    #[serde(rename = "type")]
+    pub ty: String,
+    pub required: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default: Option<String>,
+    pub example: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpringEndpointBody {
+    #[serde(rename = "type")]
+    pub ty: String,
+    pub required: bool,
+    pub content_type: String,
+    pub example: serde_json::Value,
+    /// `example` 排好版的文本：有的客户端解析 JSON 时丢掉属性的顺序
+    pub example_text: String,
+}
+
 /// `java-analyzer/sqlDiagnostics`：一个 `.sql` 缓冲区的诊断。文本由客户端发来，服务器不留状态。
 pub enum SqlDiagnostics {}
 

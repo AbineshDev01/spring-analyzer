@@ -12,7 +12,7 @@
 use std::sync::Arc;
 
 use base_db::{workspace, Db, FileId, FileKind, ModuleId, SourceFile};
-use hir::Definition;
+use hir::{Constant, Definition, Semantics};
 use rustc_hash::{FxHashMap, FxHashSet};
 use smol_str::SmolStr;
 use syntax::{
@@ -45,7 +45,11 @@ pub(crate) struct Endpoint {
     pub(crate) verb: SmolStr,
     /// 规范化后的完整路径：以 `/` 开头，没有重复和结尾的 `/`
     pub(crate) path: String,
+    /// 映射里的路径以 `/` 结尾：Spring 6 起 `/users/` 和 `/users` 是两条路由
+    pub(crate) trailing_slash: bool,
     pub(crate) class_name: Option<String>,
+    /// 具体类（`class_name`）所在的文件；方法从父类继承来时和 `file_id` 不同
+    pub(crate) class_file: FileId,
     pub(crate) method_name: SmolStr,
     /// 整个方法声明
     pub(crate) full_range: TextRange,
@@ -165,6 +169,101 @@ pub(crate) fn literal_concat(expr: &ast::Expr) -> Option<String> {
     }
 }
 
+/// 解析注解实参里的常量要用的上下文。
+pub(crate) struct Source<'a> {
+    pub(crate) sema: &'a Semantics<'a>,
+    pub(crate) db: &'a dyn Db,
+    pub(crate) file: SourceFile,
+}
+
+impl Source<'_> {
+    /// 常量表达式的文本：字面量、常量字段（`Paths.USERS`）和它们的拼接。字符串字面量是没有
+    /// 解码的原文。不是方法体里的表达式，名字静态解析。
+    pub(crate) fn constant(&self, expr: &ast::Expr) -> Option<String> {
+        let name = match expr {
+            ast::Expr::Literal(literal) => {
+                let token = literal.token()?;
+                let text = token.text();
+                return match token.kind() {
+                    SyntaxKind::STRING_LITERAL => {
+                        Some(text.strip_prefix('"')?.strip_suffix('"')?.to_owned())
+                    }
+                    SyntaxKind::INT_LITERAL | SyntaxKind::LONG_LITERAL => {
+                        Some(text.trim_end_matches(['l', 'L']).replace('_', ""))
+                    }
+                    _ => None,
+                };
+            }
+            ast::Expr::ParenExpr(paren) => return self.constant(&paren.expr()?),
+            ast::Expr::UnaryExpr(unary) if unary.op_token()?.kind() == SyntaxKind::MINUS => {
+                return Some(format!("-{}", self.constant(&unary.operand()?)?));
+            }
+            ast::Expr::BinaryExpr(binary) if binary.op_kind() == Some(SyntaxKind::PLUS) => {
+                let (lhs, rhs) = (
+                    self.constant(&binary.lhs()?)?,
+                    self.constant(&binary.rhs()?)?,
+                );
+                // 两边都像数字时可能是加法
+                let sum = lhs.parse::<i64>().is_ok() && rhs.parse::<i64>().is_ok();
+                return (!sum).then(|| lhs + &rhs);
+            }
+            ast::Expr::NameExpr(name) => name.syntax().children().find_map(ast::NameRef::cast)?,
+            ast::Expr::FieldAccess(access) => access.name_ref()?,
+            _ => return None,
+        };
+        let Definition::Field(field) = self.sema.classify_name_ref(self.file, &name)? else {
+            return None;
+        };
+        match hir::field_constant(self.db, field)? {
+            Constant::Str(text) => Some(text),
+            Constant::Int(value) => Some(value.to_string()),
+            Constant::Long(value) => Some(value.to_string()),
+            _ => None,
+        }
+    }
+
+    /// 同 [`attribute_strings`]，另外能取到常量字段的值。
+    pub(crate) fn strings(&self, annotation: &ast::Annotation, keys: &[&str]) -> Vec<String> {
+        let mut res = Vec::new();
+        for expr in attribute_exprs(annotation, keys) {
+            let values: Vec<ast::Expr> = match &expr {
+                ast::Expr::ArrayInitializer(array) => array.exprs().collect(),
+                _ => vec![expr],
+            };
+            for value in values {
+                match self.constant(&value) {
+                    Some(text) => res.push(text),
+                    None => res.extend(string_literals(value.syntax())),
+                }
+            }
+        }
+        res
+    }
+
+    /// 注解里的路径：`("/x")`、`(value = "/x")`、`(path = {"/x", Paths.Y})`。没写时是空串。
+    fn paths(&self, annotation: &ast::Annotation, keys: &[&str]) -> Vec<String> {
+        let mut paths = self.strings(annotation, keys);
+        if paths.is_empty() {
+            paths.push(String::new());
+        }
+        paths
+    }
+}
+
+/// 注解里这些属性的值；不带名字的唯一实参是 `value`。
+pub(crate) fn attribute_exprs(annotation: &ast::Annotation, keys: &[&str]) -> Vec<ast::Expr> {
+    annotation
+        .arg_list()
+        .into_iter()
+        .flat_map(|list| list.args())
+        .filter(|arg| {
+            let name = arg.name_ref().map(|name| name.text());
+            keys.contains(&name.as_deref().unwrap_or("value"))
+        })
+        .filter_map(|arg| arg.value_expr())
+        .collect()
+}
+
 fn literal_ranges(node: &SyntaxNode) -> Vec<TextRange> {
     node.descendants_with_tokens()
         .filter_map(|e| e.into_token())
@@ -196,17 +295,8 @@ pub(crate) fn attribute_strings(annotation: &ast::Annotation, keys: &[&str]) -> 
     res
 }
 
-/// 注解里的路径：`("/x")`、`(value = "/x")`、`(path = {"/x", "/y"})`。没写时是空串。
-fn paths_of(annotation: &ast::Annotation, keys: &[&str]) -> Vec<String> {
-    let mut paths = attribute_strings(annotation, keys);
-    if paths.is_empty() {
-        paths.push(String::new());
-    }
-    paths
-}
-
 /// `@RequestMapping(method = RequestMethod.POST)` 里的 HTTP 方法。
-fn request_methods(annotation: &ast::Annotation) -> Vec<String> {
+pub(crate) fn request_methods(annotation: &ast::Annotation) -> Vec<String> {
     let Some(args) = annotation.arg_list() else {
         return Vec::new();
     };
@@ -244,7 +334,7 @@ fn url_path(url: &str) -> String {
     }
 }
 
-fn join_path(prefix: &str, path: &str) -> String {
+pub(crate) fn join_path(prefix: &str, path: &str) -> String {
     let joined = format!("/{}/{}", prefix.trim_matches('/'), path.trim_matches('/'));
     let mut out = String::new();
     for ch in joined.chars() {
@@ -257,6 +347,12 @@ fn join_path(prefix: &str, path: &str) -> String {
         out.truncate(out.trim_end_matches('/').len());
     }
     out
+}
+
+/// `prefix` 和 `path` 拼起来以 `/` 结尾，而且不是根路径。
+fn has_trailing_slash(prefix: &str, path: &str) -> bool {
+    let last = if path.is_empty() { prefix } else { path };
+    last.ends_with('/') && join_path(prefix, path) != "/"
 }
 
 fn spring_verb(annotation: &str) -> Option<&'static str> {
@@ -311,13 +407,17 @@ impl Mapping {
 }
 
 /// Spring MVC 风格（服务端控制器和 Feign 客户端共用）的方法映射。
-fn mvc_mapping(method_annotations: &[(String, ast::Annotation)], jaxrs: bool) -> Mapping {
+fn mvc_mapping(
+    source: &Source<'_>,
+    method_annotations: &[(String, ast::Annotation)],
+    jaxrs: bool,
+) -> Mapping {
     let mut mapping = Mapping::default();
     for (name, annotation) in method_annotations {
         if let Some(verb) = spring_verb(name) {
             mapping.add(
                 vec![verb.to_owned()],
-                paths_of(annotation, &["value", "path"]),
+                source.paths(annotation, &["value", "path"]),
                 annotation,
             );
         } else if name == "RequestMapping" {
@@ -325,13 +425,17 @@ fn mvc_mapping(method_annotations: &[(String, ast::Annotation)], jaxrs: bool) ->
             if verbs.is_empty() {
                 verbs.push("ANY".to_owned());
             }
-            mapping.add(verbs, paths_of(annotation, &["value", "path"]), annotation);
+            mapping.add(
+                verbs,
+                source.paths(annotation, &["value", "path"]),
+                annotation,
+            );
         } else if !jaxrs {
             continue;
         } else if let Some(verb) = jaxrs_verb(name) {
             mapping.verbs.push(verb.to_owned());
         } else if name == "Path" {
-            mapping.paths = paths_of(annotation, &["value"]);
+            mapping.paths = source.paths(annotation, &["value"]);
             mapping.literals.extend(literal_ranges(annotation.syntax()));
         }
     }
@@ -339,13 +443,16 @@ fn mvc_mapping(method_annotations: &[(String, ast::Annotation)], jaxrs: bool) ->
 }
 
 /// HTTP 接口的方法映射：`@GetExchange("/x")`、`@HttpExchange(method = "POST", url = "/x")`。
-fn exchange_mapping(method_annotations: &[(String, ast::Annotation)]) -> Mapping {
+fn exchange_mapping(
+    source: &Source<'_>,
+    method_annotations: &[(String, ast::Annotation)],
+) -> Mapping {
     let mut mapping = Mapping::default();
     for (name, annotation) in method_annotations {
         if let Some(verb) = exchange_verb(name) {
             mapping.add(
                 vec![verb.to_owned()],
-                paths_of(annotation, &["value", "url"]),
+                source.paths(annotation, &["value", "url"]),
                 annotation,
             );
         } else if name == "HttpExchange" {
@@ -357,13 +464,17 @@ fn exchange_mapping(method_annotations: &[(String, ast::Annotation)]) -> Mapping
             if verbs.is_empty() {
                 verbs.push("ANY".to_owned());
             }
-            mapping.add(verbs, paths_of(annotation, &["value", "url"]), annotation);
+            mapping.add(
+                verbs,
+                source.paths(annotation, &["value", "url"]),
+                annotation,
+            );
         }
     }
     mapping
 }
 
-fn type_endpoints(decl: &ast::TypeDecl, file_id: FileId, out: &mut Vec<Endpoint>) {
+fn type_endpoints(source: &Source<'_>, decl: &ast::TypeDecl, out: &mut Vec<Endpoint>) {
     let class_annotations = annotations(decl.syntax());
     let find = |wanted: &str| {
         class_annotations
@@ -371,8 +482,9 @@ fn type_endpoints(decl: &ast::TypeDecl, file_id: FileId, out: &mut Vec<Endpoint>
             .find(|(name, _)| name == wanted)
             .map(|(_, a)| a)
     };
+    let file_id = source.file.file_id(source.db);
     let is_interface = decl.syntax().kind() == SyntaxKind::INTERFACE_DECL;
-    let request_mapping = find("RequestMapping").map(|a| paths_of(a, &["value", "path"]));
+    let request_mapping = find("RequestMapping").map(|a| source.paths(a, &["value", "path"]));
     // Feign 客户端：url 的路径部分 + path 属性 + 类上的 `@RequestMapping`
     let feign = find("FeignClient").map(|feign| {
         let service = attribute_strings(feign, &["value", "name"])
@@ -394,13 +506,13 @@ fn type_endpoints(decl: &ast::TypeDecl, file_id: FileId, out: &mut Vec<Endpoint>
     });
     let exchange = find("HttpExchange");
     let exchange_prefixes: Vec<String> = exchange
-        .map(|a| paths_of(a, &["value", "url"]))
+        .map(|a| source.paths(a, &["value", "url"]))
         .unwrap_or_else(|| vec![String::new()])
         .iter()
         .map(|url| url_path(url))
         .collect();
     let server_prefixes: Vec<String> = request_mapping
-        .or_else(|| find("Path").map(|a| paths_of(a, &["value"])))
+        .or_else(|| find("Path").map(|a| source.paths(a, &["value"])))
         .unwrap_or_else(|| vec![String::new()]);
     let class_name = decl.name().map(|n| n.text().to_string());
     let Some(body) = decl.body() else { return };
@@ -411,10 +523,14 @@ fn type_endpoints(decl: &ast::TypeDecl, file_id: FileId, out: &mut Vec<Endpoint>
             let side = Side::Client {
                 service: service.clone(),
             };
-            (side, prefixes, mvc_mapping(&method_annotations, false))
+            (
+                side,
+                prefixes,
+                mvc_mapping(source, &method_annotations, false),
+            )
         } else {
             let mapping = if is_interface || exchange.is_some() {
-                exchange_mapping(&method_annotations)
+                exchange_mapping(source, &method_annotations)
             } else {
                 Mapping::default()
             };
@@ -428,7 +544,7 @@ fn type_endpoints(decl: &ast::TypeDecl, file_id: FileId, out: &mut Vec<Endpoint>
                 (
                     Side::Server,
                     &server_prefixes,
-                    mvc_mapping(&method_annotations, true),
+                    mvc_mapping(source, &method_annotations, true),
                 )
             }
         };
@@ -447,7 +563,9 @@ fn type_endpoints(decl: &ast::TypeDecl, file_id: FileId, out: &mut Vec<Endpoint>
                         side: side.clone(),
                         verb: SmolStr::new(verb),
                         path: join_path(prefix, path),
+                        trailing_slash: has_trailing_slash(prefix, path),
                         class_name: class_name.clone(),
+                        class_file: file_id,
                         method_name: SmolStr::new(name.text()),
                         full_range: method.syntax().text_range(),
                         focus_range: name.syntax().text_range(),
@@ -462,8 +580,9 @@ fn type_endpoints(decl: &ast::TypeDecl, file_id: FileId, out: &mut Vec<Endpoint>
 /// 契约接口相关的类型：继承关系按简单名记，跨文件在 `contract_endpoints` 里连起来。
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Role {
-    /// 带 Spring MVC / JAX-RS 映射、没有 `@FeignClient` 的接口
-    Contract,
+    /// 带映射、没有 `@FeignClient` 的接口。`exchange`：映射是 `@HttpExchange` 一类，
+    /// 只有控制器实现它才是服务端
+    Contract { exchange: bool },
     /// 实现接口的具体类（控制器、JAX-RS 资源类）
     Implementation,
     /// 抽象基类：具体子类继承它的处理方法（抽象类本身不会被注册成端点）
@@ -495,7 +614,9 @@ struct TypeShape {
     extends: Vec<String>,
     /// `implements` 子句里的简单名
     implements: Vec<String>,
-    /// 类型上的 `@RequestMapping` / `@Path`
+    /// 带 `@Controller` / `@RestController`
+    controller: bool,
+    /// 类型上的 `@RequestMapping` / `@Path` / `@HttpExchange`
     prefixes: Option<Vec<String>>,
     methods: Vec<MethodShape>,
 }
@@ -511,7 +632,7 @@ impl TypeShape {
     }
 }
 
-fn type_shape(decl: &ast::TypeDecl) -> Option<TypeShape> {
+fn type_shape(source: &Source<'_>, decl: &ast::TypeDecl) -> Option<TypeShape> {
     let class_annotations = annotations(decl.syntax());
     let find = |wanted: &str| {
         class_annotations
@@ -536,13 +657,23 @@ fn type_shape(decl: &ast::TypeDecl) -> Option<TypeShape> {
         );
     }
     let prefixes = find("RequestMapping")
-        .map(|a| paths_of(a, &["value", "path"]))
-        .or_else(|| find("Path").map(|a| paths_of(a, &["value"])));
+        .map(|a| source.paths(a, &["value", "path"]))
+        .or_else(|| find("Path").map(|a| source.paths(a, &["value"])))
+        .or_else(|| {
+            let urls = source.paths(find("HttpExchange")?, &["value", "url"]);
+            Some(urls.iter().map(|url| url_path(url)).collect())
+        });
     let body = decl.body()?;
+    let mut exchange = false;
     let mut methods = Vec::new();
     for method in body.syntax().children().filter_map(ast::MethodDecl::cast) {
         let Some(name) = method.name() else { continue };
-        let mapping = mvc_mapping(&annotations(method.syntax()), true);
+        let method_annotations = annotations(method.syntax());
+        let mut mapping = mvc_mapping(source, &method_annotations, true);
+        if is_interface && mapping.verbs.is_empty() {
+            mapping = exchange_mapping(source, &method_annotations);
+            exchange |= !mapping.verbs.is_empty();
+        }
         methods.push(MethodShape {
             name: SmolStr::new(name.text()),
             params: method.param_list().map_or(0, |l| l.params().count()),
@@ -571,10 +702,10 @@ fn type_shape(decl: &ast::TypeDecl) -> Option<TypeShape> {
         );
         Role::Feign { service, base }
     } else if is_interface {
-        if find("HttpExchange").is_some() || !methods.iter().any(|m| !m.verbs.is_empty()) {
+        if !methods.iter().any(|m| !m.verbs.is_empty()) {
             return None;
         }
-        Role::Contract
+        Role::Contract { exchange }
     } else {
         let is_abstract = decl
             .syntax()
@@ -601,6 +732,7 @@ fn type_shape(decl: &ast::TypeDecl) -> Option<TypeShape> {
         role,
         extends,
         implements,
+        controller: find("Controller").or(find("RestController")).is_some(),
         prefixes,
         methods,
     })
@@ -619,6 +751,7 @@ fn file_shapes(db: &dyn Db, file: SourceFile, scan: Scan) -> Arc<Vec<TypeShape>>
     if !text.contains("implements")
         && !text.contains("extends")
         && !text.contains("Mapping")
+        && !text.contains("Exchange")
         && !text.contains("@Path")
     {
         return Arc::new(Vec::new());
@@ -630,10 +763,12 @@ fn file_shapes(db: &dyn Db, file: SourceFile, scan: Scan) -> Arc<Vec<TypeShape>>
         Scan::SingleFile => base_db::parse(db, file),
     }
     .syntax_node();
+    let sema = &Semantics::new(db);
+    let source = Source { sema, db, file };
     Arc::new(
         root.descendants()
             .filter_map(ast::TypeDecl::cast)
-            .filter_map(|decl| type_shape(&decl))
+            .filter_map(|decl| type_shape(&source, &decl))
             .collect(),
     )
 }
@@ -667,7 +802,7 @@ fn contract_endpoints(shapes: &[FileShapes], out: &mut Vec<Endpoint>) {
     for (file_id, _, file_shapes) in shapes {
         for shape in file_shapes.iter() {
             match shape.role {
-                Role::Contract => contracts
+                Role::Contract { .. } => contracts
                     .entry(shape.name.as_str())
                     .or_default()
                     .push((*file_id, shape)),
@@ -712,7 +847,7 @@ fn contract_endpoints(shapes: &[FileShapes], out: &mut Vec<Endpoint>) {
                         *contract_file,
                         *module,
                         side.clone(),
-                        &shape.name,
+                        (&shape.name, *contract_file),
                         cm,
                         cm,
                         &prefixes,
@@ -794,6 +929,10 @@ fn inherited_endpoints(
         .filter_map(|name| contracts.get(name.as_str()))
         .flatten()
         .map(|(_, contract)| *contract)
+        .filter(|contract| {
+            contract.role != Role::Contract { exchange: true }
+                || chain.iter().any(|(_, s)| s.controller)
+        })
         .collect();
     if chain.len() == 1 && implemented.is_empty() {
         return;
@@ -822,7 +961,7 @@ fn inherited_endpoints(
                     *decl_file,
                     module,
                     Side::Server,
-                    &shape.name,
+                    (&shape.name, file_id),
                     method,
                     method,
                     &prefixes,
@@ -835,7 +974,7 @@ fn inherited_endpoints(
                     *decl_file,
                     module,
                     Side::Server,
-                    &shape.name,
+                    (&shape.name, file_id),
                     method,
                     mapping,
                     &prefixes,
@@ -859,7 +998,7 @@ fn inherited_endpoints(
                         *decl_file,
                         module,
                         Side::Server,
-                        &shape.name,
+                        (&shape.name, file_id),
                         method,
                         cm,
                         &prefixes,
@@ -878,7 +1017,7 @@ fn push_endpoints(
     file_id: FileId,
     module: Option<ModuleId>,
     side: Side,
-    class_name: &str,
+    (class_name, class_file): (&str, FileId),
     at: &MethodShape,
     mapping: &MethodShape,
     prefixes: &[String],
@@ -898,7 +1037,9 @@ fn push_endpoints(
                     side: side.clone(),
                     verb: SmolStr::new(verb),
                     path: join_path(prefix, path),
+                    trailing_slash: has_trailing_slash(prefix, path),
                     class_name: Some(class_name.to_owned()),
+                    class_file,
                     method_name: at.name.clone(),
                     full_range: at.full_range,
                     focus_range: at.focus_range,
@@ -918,9 +1059,11 @@ fn file_endpoints(db: &dyn Db, file: SourceFile) -> Arc<Vec<Endpoint>> {
         return Arc::new(Vec::new());
     }
     let root = base_db::parse_uncached(db, file).syntax_node();
+    let sema = &Semantics::new(db);
+    let source = Source { sema, db, file };
     let mut res = Vec::new();
     for decl in root.descendants().filter_map(ast::TypeDecl::cast) {
-        type_endpoints(&decl, file.file_id(db), &mut res);
+        type_endpoints(&source, &decl, &mut res);
     }
     Arc::new(res)
 }
@@ -972,7 +1115,7 @@ fn may_have_route_annotation(db: &dyn Db, file: SourceFile) -> bool {
 
 /// 工作区里的全部端点（服务端和客户端）。
 #[salsa::tracked]
-fn workspace_endpoints(db: &dyn Db) -> Arc<Vec<Endpoint>> {
+pub(crate) fn workspace_endpoints(db: &dyn Db) -> Arc<Vec<Endpoint>> {
     let files = workspace(db).files(db);
     let workspace_files = files.workspace_files();
     let mut res = Vec::new();
@@ -1270,7 +1413,7 @@ fn endpoint_ranges(db: &dyn Db, file: SourceFile) -> Arc<Vec<TextRange>> {
         let linked = shape.supers().next().is_some();
         for m in &shape.methods {
             match shape.role {
-                Role::Contract if !m.verbs.is_empty() => push(m.focus_range, &m.literals),
+                Role::Contract { .. } if !m.verbs.is_empty() => push(m.focus_range, &m.literals),
                 Role::Implementation | Role::Base if linked && m.verbs.is_empty() => {
                     push(m.focus_range, &[]);
                 }

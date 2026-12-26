@@ -550,6 +550,58 @@ where `uri` is any file of the application or its module directory and `prefix` 
 - Values are sent as they are. Do not show those marked `secret` without asking.
 - `imports` lists `spring.config.import` targets, which are not read.
 
+### `java-analyzer/springEndpoints`
+
+All HTTP endpoints of the project's Spring controllers, with what a client needs to call
+them. Params: `{ "textDocument": { "uri": "file:///…" } }` for the endpoints of one file, or
+`{}` for the whole workspace. Unsaved text of open documents counts.
+
+```jsonc
+{
+  "endpoints": [
+    {
+      "methods": ["PUT"],               // empty: any method
+      "path": "/api/users/{id}",
+      "location": { "uri": "file:///…/UserController.java", "range": {} },
+      "range": {},
+      "handler": "UserController.update",
+      "module": "file:///…/app",
+      "basePath": "/shop",
+      "consumes": [],
+      "produces": [],
+      "secured": "@PreAuthorize(\"hasRole('ADMIN')\")",
+      "parameters": [
+        { "in": "path", "name": "id", "type": "long", "required": true, "example": "1" },
+        { "in": "query", "name": "notify", "type": "boolean", "required": false, "default": "true", "example": "true" }
+      ],
+      "body": {
+        "type": "UserRequest",
+        "required": true,
+        "contentType": "application/json",
+        "example": { "name": "string", "email": "user@example.com" },
+        "exampleText": "{\n  \"name\": \"string\",\n  \"email\": \"user@example.com\"\n}"
+      }
+    }
+  ]
+}
+```
+
+- `path` combines the class and method mappings. Placeholders and `basePath` (servlet context
+  path plus `spring.mvc.servlet.path`, or the WebFlux base path) follow the active profiles
+  and overrides, as in `springEnvironment`. A handler with several paths has one entry for each.
+- `location` is the handler method's name and `range` the whole method. A handler inherited
+  from a base class is located there, while `handler` names the concrete controller.
+- `in` is `path`, `query`, `header`, `cookie`, `form` or `part`. A bound object has one
+  parameter per property (`address.city`), `Pageable` becomes `page`, `size` and `sort`, and
+  arguments supplied by the framework are left out.
+- `body.example` has the properties Jackson would read, in declaration order. Library types it
+  does not know are `{}`. `exampleText` is the same value as indented text, for clients whose
+  JSON decoder loses the order. Examples are always the same for the same source.
+- `secured`, `default` and `body` are omitted when there is none.
+- Feign and `@HttpExchange` clients are not listed, nor are JAX-RS resources and functional
+  routes. Controllers in test sources are returned only when their file is requested.
+- Requests wait for project import and support `$/cancelRequest`.
+
 ### `java-analyzer/sqlDiagnostics`
 
 Check a `.sql` buffer. The text comes with the request and is not remembered; send the
