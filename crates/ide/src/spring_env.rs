@@ -61,7 +61,7 @@ pub struct EnvironmentProperty {
 pub struct PropertyCandidate {
     /// 原样的值
     pub value: String,
-    /// 文件名，或启动配置的名字
+    /// 文件名（`config/` 目录里的带上它），或启动配置的名字
     pub source: String,
     /// 配置文件里键的位置
     pub location: Option<(FileId, TextRange)>,
@@ -364,7 +364,7 @@ fn environment(db: &dyn Db, module: Option<ModuleId>, test: bool) -> Arc<SpringE
             }
             let candidate = PropertyCandidate {
                 value: property.value.clone(),
-                source: property.file_name.to_string(),
+                source: doc.file.clone(),
                 location: Some((property.file_id, property.key_range)),
                 status: status.clone(),
             };

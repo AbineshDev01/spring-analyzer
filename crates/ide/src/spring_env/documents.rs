@@ -138,7 +138,11 @@ pub(super) fn documents(db: &dyn Db, module: Option<ModuleId>, test: bool) -> Ve
                 profile: profile.clone(),
                 conditions,
                 shadowed,
-                file: resource.name.to_string(),
+                file: if config_dir {
+                    format!("config/{}", resource.name)
+                } else {
+                    resource.name.to_string()
+                },
                 properties,
             });
         }
