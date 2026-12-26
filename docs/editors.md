@@ -514,6 +514,52 @@ The debug adapter uses this project model when explicit paths are omitted.
 - Gradle dependency jars come from the compile class path. Dependencies declared only as
   `runtimeOnly` are omitted.
 
+### `java-analyzer/springEnvironment`
+
+The configuration an application ends up with: every key, the value that wins, and all
+other places that set it. Params: `{ "uri": "file:///…", "prefix": "spring.datasource" }`,
+where `uri` is any file of the application or its module directory and `prefix` is optional.
+
+```json
+{
+  "module": "app",
+  "activeProfiles": ["dev"],
+  "profilesFrom": "application.yml",
+  "imports": [],
+  "properties": [
+    {
+      "key": "app.url",
+      "value": "http://dev",
+      "source": "application.yml",
+      "secret": false,
+      "candidates": [
+        { "value": "http://${app.host}", "source": "application.yml", "location": {}, "status": "active", "profile": null },
+        { "value": "https://x", "source": "application-prod.yml", "location": {}, "status": "inactive", "profile": "prod" }
+      ]
+    }
+  ]
+}
+```
+
+- `candidates` are ordered by precedence; when `value` is set the first one is the winner.
+  `status` is `active`, `inactive` (needs `profile`) or `shadowed` (a module earlier on the
+  class path has a file of the same name).
+- `profilesFrom` is null when nothing sets a profile and Spring uses `default`.
+- Values are sent as they are. Do not show those marked `secret` without asking.
+- `imports` lists `spring.config.import` targets, which are not read.
+
+### `java-analyzer/setSpringOverrides`
+
+Notification: configuration given when the application is started, highest precedence first.
+It replaces the previous list and applies to the whole workspace.
+
+```json
+{ "overrides": [
+  { "source": "App: arguments", "key": "spring.profiles.active", "value": "dev" },
+  { "source": "App: environment", "key": "SPRING_DATASOURCE_URL", "value": "jdbc:…", "env": true }
+] }
+```
+
 ### `java-analyzer/springBootMainClasses`
 
 List the runnable main classes of the workspace's Spring Boot modules, for

@@ -106,6 +106,20 @@ impl ProjectGraph {
         &self.libraries[id.0 as usize]
     }
 
+    /// 路径所在的模块和它是不是测试代码：先看源码根（嵌套时取最深的），
+    /// 不在任何源码根下时取模块根是它最长前缀的那个模块。
+    pub fn module_at(&self, path: &Path) -> Option<(ModuleId, bool)> {
+        if let Some((module, root)) = self.source_root_of(path) {
+            return Some((module, root.kind == SourceRootKind::Test));
+        }
+        self.modules
+            .iter()
+            .enumerate()
+            .filter(|(_, module)| path.starts_with(&module.root))
+            .max_by_key(|(_, module)| module.root.components().count())
+            .map(|(i, _)| (ModuleId(i as u32), false))
+    }
+
     /// 路径落在哪个模块的哪个源码根下。多个根互相嵌套时取最深的那个。
     pub fn source_root_of(&self, path: &Path) -> Option<(ModuleId, &SourceRoot)> {
         let mut best: Option<(ModuleId, &SourceRoot)> = None;

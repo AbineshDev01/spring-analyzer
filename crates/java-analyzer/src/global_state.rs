@@ -592,6 +592,7 @@ impl GlobalState {
                 || request.method == lsp_ext::SpringBeanMarkers::METHOD
                 || request.method == lsp_ext::SpringBootMainClasses::METHOD
                 || request.method == lsp_ext::JunitTests::METHOD
+                || request.method == lsp_ext::SpringEnvironment::METHOD
                 || request.method == lsp_ext::SpringAopMarkers::METHOD
                 || request.method == lsp_ext::SpringAopAdvised::METHOD
                 || request.method == lsp_ext::SpringEventMarkers::METHOD
@@ -800,6 +801,7 @@ impl GlobalState {
                 handlers::spring_boot_main_classes,
             )
             .on::<lsp_ext::JunitTests>(Tier::Background, handlers::junit_tests)
+            .on::<lsp_ext::SpringEnvironment>(Tier::Normal, handlers::spring_environment)
             .on::<lsp_ext::SpringAopMarkers>(Tier::Background, handlers::spring_aop_markers)
             .on::<lsp_ext::SpringAopAdvised>(Tier::Background, handlers::spring_aop_advised)
             .on::<lsp_ext::SpringEventMarkers>(Tier::Background, handlers::spring_event_markers)
@@ -1147,6 +1149,24 @@ impl GlobalState {
                     }
                 }
                 self.start_project_load();
+            }
+            lsp_ext::SetSpringOverrides::METHOD => {
+                let Some(p) = params::<lsp_ext::SetSpringOverrides>(notification) else {
+                    return;
+                };
+                let overrides = p
+                    .overrides
+                    .into_iter()
+                    .map(|o| base_db::SpringOverride {
+                        source: o.source,
+                        key: o.key,
+                        value: o.value,
+                        env: o.env,
+                    })
+                    .collect();
+                if self.host.set_spring_overrides(overrides) {
+                    self.notify_markers_changed();
+                }
             }
             notif::DidChangeConfiguration::METHOD => {
                 let Some(p) = params::<notif::DidChangeConfiguration>(notification) else {

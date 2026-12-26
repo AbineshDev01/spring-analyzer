@@ -118,6 +118,8 @@ impl Client {
             "java-analyzer/springBeanMarkers",
             "java-analyzer/springBootMainClasses",
             "java-analyzer/junitTests",
+            "java-analyzer/springEnvironment",
+            "java-analyzer/setSpringOverrides",
             "java-analyzer/springAopMarkers",
             "java-analyzer/springAopAdvised",
             "java-analyzer/springEventMarkers",
@@ -816,6 +818,148 @@ fn closed_files_are_decoded_with_the_module_encoding() {
 /// （这里用独立的本地仓库装一个空 jar，不碰 `~/.m2`）的主源码根里的主类。测试源码根和
 /// 没有 Boot 依赖的模块不算；`@SpringBootApplication` 的排前面。请求在导入完成前就发出：
 /// 服务器等导入完再回复，不返回空结果。
+/// 同一个键在几个 profile 里都有值、同一个接口有几个 Bean：悬停、跳转和请求按激活的 profile 走，
+/// 客户端给了启动配置就跟着变。
+#[test]
+fn spring_environment_follows_active_profiles() {
+    let pom = "<project><modelVersion>4.0.0</modelVersion><groupId>g</groupId>\
+        <artifactId>app</artifactId><version>1</version></project>";
+    let mail = "package demo;\n\n\
+        @interface Component {}\n\
+        @interface Autowired {}\n\
+        @interface Value { String value(); }\n\
+        @interface Profile { String[] value(); }\n\
+        @interface ConditionalOnProperty { String[] name(); String havingValue() default \"\"; }\n\
+        interface Mail {}\n\
+        @Component @Profile(\"!prod\") class LogMail implements Mail {}\n\
+        @Component @Profile(\"prod\") class SmtpMail implements Mail {}\n\
+        @Component @ConditionalOnProperty(name = \"app.queue\", havingValue = \"on\") class QueueMail implements Mail {}\n\
+        @Component class Sender {\n\
+        \x20   @Autowired Mail mail;\n\
+        \x20   @Value(\"${app.url}\") String url;\n\
+        }\n";
+    let base =
+        "spring:\n  profiles:\n    active: dev\napp:\n  host: base\n  url: http://${app.host}\n";
+    let project = TempProject::new(&[
+        ("pom.xml", pom),
+        ("src/main/java/demo/Mail.java", mail),
+        ("src/main/resources/application.yml", base),
+        (
+            "src/main/resources/application-dev.yml",
+            "app:\n  host: dev\n",
+        ),
+        (
+            "src/main/resources/application-prod.properties",
+            "app.host=prod\napp.url=https://${app.host}\n",
+        ),
+        // 测试的配置不影响主代码
+        (
+            "src/test/resources/application-dev.yml",
+            "app:\n  host: test\n",
+        ),
+    ]);
+    let mut client = Client::start_with_options(
+        &project.root,
+        json!({}),
+        json!({"maven": {"useCli": false}}),
+    );
+    let java = Url::from_file_path(project.path("src/main/java/demo/Mail.java"))
+        .unwrap()
+        .to_string();
+    let yaml = Url::from_file_path(project.path("src/main/resources/application.yml"))
+        .unwrap()
+        .to_string();
+    let at = |text: &str, needle: &str| {
+        let (line, content) = text
+            .lines()
+            .enumerate()
+            .find(|(_, content)| content.contains(needle))
+            .unwrap();
+        json!({"line": line, "character": content.find(needle).unwrap()})
+    };
+    let hover = |client: &mut Client, uri: &str, position: Value| {
+        let params = json!({"textDocument": {"uri": uri}, "position": position});
+        let result = client.request_raw("textDocument/hover", params);
+        result["contents"]["value"].as_str().unwrap().to_owned()
+    };
+
+    for (uri, language, text) in [(&java, "java", mail), (&yaml, "yaml", base)] {
+        client.notify_raw(
+            "textDocument/didOpen",
+            json!({"textDocument": {"uri": uri, "languageId": language, "version": 1, "text": text}}),
+        );
+    }
+    // 这个请求等导入完成才回答
+    client.request_raw("java-analyzer/springEnvironment", json!({"uri": java}));
+    let text = hover(&mut client, &yaml, at(base, "host"));
+    assert!(
+        text.contains("`dev` with profile `dev` (application.yml)"),
+        "{text}"
+    );
+    assert!(
+        text.contains("- **✓ `application-dev.yml`**: `dev`"),
+        "{text}"
+    );
+    assert!(text.contains("- ~~`application.yml`~~: `base`"), "{text}");
+    assert!(text.contains("needs profile `prod`"), "{text}");
+    assert!(!text.contains("test"), "{text}");
+    let text = hover(&mut client, &java, at(mail, "app.url"));
+    assert!(text.contains("`http://dev`"), "{text}");
+    let mail_field = at(mail, "mail;");
+    let text = hover(&mut client, &java, mail_field.clone());
+    let (injected, rest) = text
+        .split_once("Not registered with profile `dev`")
+        .unwrap();
+    assert!(
+        injected.contains("logMail") && !injected.contains("smtpMail"),
+        "{text}"
+    );
+    assert!(
+        rest.contains("smtpMail") && rest.contains("app.queue is not set"),
+        "{text}"
+    );
+    let implementations = |client: &mut Client| {
+        let params = json!({"textDocument": {"uri": java}, "position": mail_field.clone()});
+        let result = client.request_raw("textDocument/implementation", params);
+        result.as_array().unwrap().len()
+    };
+    assert_eq!(implementations(&mut client), 1);
+
+    client.notify_raw(
+        "java-analyzer/setSpringOverrides",
+        json!({"overrides": [
+            {"source": "App: arguments", "key": "spring.profiles.active", "value": "prod"},
+            {"source": "App: environment", "key": "APP_QUEUE", "value": "on", "env": true},
+        ]}),
+    );
+    assert_eq!(implementations(&mut client), 2);
+    let params = json!({"uri": java, "prefix": "app"});
+    let result = client.request_raw("java-analyzer/springEnvironment", params);
+    assert_eq!(result["activeProfiles"], json!(["prod"]));
+    assert_eq!(result["profilesFrom"], "App: arguments");
+    let url = result["properties"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["key"] == "app.url")
+        .unwrap();
+    assert_eq!(url["value"], "https://prod");
+    assert_eq!(url["source"], "application-prod.properties");
+    assert_eq!(
+        url["candidates"][0]["location"]["range"]["start"]["line"],
+        1
+    );
+    let params = json!({"textDocument": {"uri": java}, "position": at(mail, "app.url")});
+    let targets = client.request_raw("textDocument/definition", params);
+    let first = targets[0]["targetUri"]
+        .as_str()
+        .or(targets[0]["uri"].as_str());
+    assert!(
+        first.unwrap().ends_with("application-prod.properties"),
+        "{targets}"
+    );
+}
+
 #[test]
 fn spring_boot_main_classes_of_maven_project() {
     let root_pom = "<project><modelVersion>4.0.0</modelVersion><groupId>g</groupId>\

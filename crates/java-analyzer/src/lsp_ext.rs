@@ -1131,6 +1131,87 @@ pub struct SpringBootMainClass {
     pub spring_boot_application: bool,
 }
 
+/// `java-analyzer/springEnvironment`：应用按当前 profile 实际得到的配置，每个键列出全部候选，
+/// 赢的在前。规则和看不到的来源见 `ide::spring_env`。
+pub enum SpringEnvironment {}
+
+impl lsp_types::request::Request for SpringEnvironment {
+    type Params = SpringEnvironmentParams;
+    type Result = SpringEnvironmentResult;
+    const METHOD: &'static str = "java-analyzer/springEnvironment";
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpringEnvironmentParams {
+    /// 应用里的任何文件，或者模块目录
+    pub uri: lsp_types::Url,
+    /// 只要这个键和它下面的
+    #[serde(default)]
+    pub prefix: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpringEnvironmentResult {
+    pub module: Option<String>,
+    /// 后面的优先
+    pub active_profiles: Vec<String>,
+    /// 设置 profile 的地方；没设置过（用的是 `default`）时为空
+    pub profiles_from: Option<String>,
+    /// 没有读的 `spring.config.import`
+    pub imports: Vec<String>,
+    pub properties: Vec<SpringEnvironmentProperty>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpringEnvironmentProperty {
+    pub key: String,
+    /// `${...}` 已代入（找不到的原样留下）；没有激活的来源时为空
+    pub value: Option<String>,
+    /// 赢的来源
+    pub source: Option<String>,
+    /// 看起来是密码之类：客户端不要直接显示
+    pub secret: bool,
+    pub candidates: Vec<SpringEnvironmentCandidate>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpringEnvironmentCandidate {
+    pub value: String,
+    pub source: String,
+    pub location: Option<lsp_types::Location>,
+    /// `active`、`inactive`（缺 `profile`）、`shadowed`（同名文件在类路径前面）
+    pub status: String,
+    pub profile: Option<String>,
+}
+
+/// `java-analyzer/setSpringOverrides`（客户端通知）：启动应用时给的配置，优先级高的在前。
+/// 整个替换上一次的。
+pub enum SetSpringOverrides {}
+
+impl lsp_types::notification::Notification for SetSpringOverrides {
+    type Params = SetSpringOverridesParams;
+    const METHOD: &'static str = "java-analyzer/setSpringOverrides";
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct SetSpringOverridesParams {
+    pub overrides: Vec<SpringOverrideParam>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct SpringOverrideParam {
+    pub source: String,
+    pub key: String,
+    pub value: String,
+    /// 环境变量（按 `SPRING_DATASOURCE_URL` 的写法匹配键）
+    #[serde(default)]
+    pub env: bool,
+}
+
 /// `java-analyzer/junitTests`：测试源码根里的全部 JUnit 测试类和测试方法的位置，
 /// 供 neotest 适配器和行侧图标用。导入完成前发出时，服务器等导入完再回复。
 pub enum JunitTests {}

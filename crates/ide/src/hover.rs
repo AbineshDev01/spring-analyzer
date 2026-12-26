@@ -424,6 +424,18 @@ pub(crate) fn hover(db: &dyn Db, position: FilePosition) -> Option<RangeInfo<Hov
     if let Some((placeholder, module)) =
         ide_db::spring::property_reference_at(db, file, position.offset)
     {
+        let test = crate::beans::location(db, position.file_id).1;
+        let env = crate::spring_env::environment_for(db, module, test);
+        if let Some(docs) = crate::spring_env_hover::value_lines(&env, &placeholder.key) {
+            return Some(RangeInfo {
+                range: placeholder.key_range,
+                info: HoverResult {
+                    signature: placeholder.key,
+                    container: None,
+                    docs: Some(docs),
+                },
+            });
+        }
         let found = ide_db::spring::matching_properties(db, module, &placeholder.key);
         if found.is_empty() {
             return None;
@@ -467,6 +479,7 @@ pub(crate) fn hover(db: &dyn Db, position: FilePosition) -> Option<RangeInfo<Hov
         let extra = crate::endpoints::hover_lines(db, &def)
             .into_iter()
             .chain(crate::beans::hover_lines(db, &def))
+            .chain(crate::spring_env_hover::member_lines(db, file, &def))
             .reduce(|a, b| format!("{a}\n\n{b}"));
         if let Some(lines) = extra {
             info.docs = Some(match info.docs.take() {

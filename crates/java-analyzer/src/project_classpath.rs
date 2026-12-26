@@ -106,21 +106,6 @@ fn path_string(path: &Path) -> String {
     path.to_string_lossy().into_owned()
 }
 
-/// 路径所在的模块和它是不是测试代码：先看源码根（嵌套时取最深的），
-/// 不在任何源码根下时取模块根是它最长前缀的那个模块。
-fn module_at(graph: &ProjectGraph, path: &Path) -> Option<(ModuleId, bool)> {
-    if let Some((module, root)) = graph.source_root_of(path) {
-        return Some((module, root.kind == SourceRootKind::Test));
-    }
-    graph
-        .modules
-        .iter()
-        .enumerate()
-        .filter(|(_, module)| path.starts_with(&module.root))
-        .max_by_key(|(_, module)| module.root.components().count())
-        .map(|(i, _)| (ModuleId(i as u32), false))
-}
-
 /// 处理请求。出错时返回错误码和给用户看的消息。
 pub fn handle(
     graph: &ProjectGraph,
@@ -134,11 +119,12 @@ pub fn handle(
             base_db::tr!("不是文件 URI: {}", "Not a file URI: {}", params.uri),
         )
     })?;
-    let (module, in_tests) = module_at(graph, &path)
+    let (module, in_tests) = graph
+        .module_at(&path)
         .or_else(|| {
             // 客户端给的路径可能没有解析符号链接（macOS 的 /var → /private/var）
             let canonical = project_model::canonicalize(&path).ok()?;
-            module_at(graph, &canonical)
+            graph.module_at(&canonical)
         })
         .ok_or_else(|| {
             (

@@ -118,10 +118,21 @@ pub(crate) fn hover(
 ) -> Option<RangeInfo<HoverResult>> {
     let (key, range) = spring::config_key_at(&resource.name, &resource.text, offset)?;
     let set = MetadataSet::load(db);
-    let info = match set.resolve(&key) {
+    let env = crate::spring_env::environment_of_file(db, resource.file_id);
+    let values = crate::spring_env_hover::value_lines(&env, &key);
+    let mut info = match set.resolve(&key) {
         KeyMatch::Property(property) | KeyMatch::Within(property) => property_hover(db, property),
         KeyMatch::Group(group) | KeyMatch::WithinGroup(group) => group_hover(group),
-        KeyMatch::Unknown { .. } => return None,
+        KeyMatch::Unknown { .. } if values.is_none() => return None,
+        KeyMatch::Unknown { .. } => HoverResult {
+            signature: key,
+            container: None,
+            docs: None,
+        },
+    };
+    info.docs = match (values, info.docs.take()) {
+        (Some(values), Some(docs)) => Some(format!("{values}\n\n---\n\n{docs}")),
+        (values, docs) => values.or(docs),
     };
     Some(RangeInfo { range, info })
 }

@@ -198,6 +198,21 @@ pub struct Workspace {
     /// 非 Java 的资源文件（Spring 的 `application.properties` / `.yml` 等），不参与解析和索引
     #[returns(ref)]
     pub resources: Arc<Vec<ResourceFile>>,
+    /// 应用启动时给的配置（运行配置的环境变量、参数），优先级高的在前
+    #[default]
+    #[returns(ref)]
+    pub spring_overrides: Arc<Vec<SpringOverride>>,
+}
+
+/// 配置文件之外、启动应用时给的一个配置值。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpringOverride {
+    /// 给用户看的来源，如 `App: environment`
+    pub source: String,
+    pub key: String,
+    pub value: String,
+    /// 环境变量：`SPRING_DATASOURCE_URL` 对应 `spring.datasource.url`
+    pub env: bool,
 }
 
 /// 一个资源文件：配置文件的文本和它所属的模块。

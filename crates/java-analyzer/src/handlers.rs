@@ -1443,6 +1443,79 @@ pub fn spring_config_associations(
     })
 }
 
+pub fn spring_environment(
+    snap: Snapshot,
+    params: lsp_ext::SpringEnvironmentParams,
+) -> anyhow::Result<lsp_ext::SpringEnvironmentResult> {
+    let path = proto::url_to_path(&params.uri)?;
+    let env = snap.analysis.spring_environment(&path)?;
+    let prefix = params.prefix.as_deref().map(ide::canonical_key);
+    let wanted = |key: &str| {
+        prefix.as_deref().is_none_or(|prefix| {
+            ide::canonical_key(key)
+                .strip_prefix(prefix)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with(['.', '[']))
+        })
+    };
+    let mut docs: TargetDocs = Default::default();
+    let mut properties = Vec::new();
+    for property in env
+        .properties
+        .iter()
+        .filter(|property| wanted(&property.key))
+    {
+        let mut candidates = Vec::with_capacity(property.candidates.len());
+        for candidate in &property.candidates {
+            let location = match candidate.location {
+                Some((file_id, range)) => target_location(&snap, &mut docs, file_id, range)?,
+                None => None,
+            };
+            let (status, profile) = match &candidate.status {
+                ide::CandidateStatus::Active => ("active", None),
+                ide::CandidateStatus::Inactive(profile) => ("inactive", Some(profile.clone())),
+                ide::CandidateStatus::Shadowed => ("shadowed", None),
+            };
+            candidates.push(lsp_ext::SpringEnvironmentCandidate {
+                value: candidate.value.clone(),
+                source: candidate.source.clone(),
+                location,
+                status: status.to_owned(),
+                profile,
+            });
+        }
+        properties.push(lsp_ext::SpringEnvironmentProperty {
+            key: property.key.clone(),
+            value: property.value.clone(),
+            source: property
+                .value
+                .is_some()
+                .then(|| property.candidates[0].source.clone()),
+            secret: property
+                .candidates
+                .iter()
+                .map(|candidate| &candidate.value)
+                .chain(&property.value)
+                .any(|value| ide::is_secret(&property.key, value)),
+            candidates,
+        });
+    }
+    Ok(lsp_ext::SpringEnvironmentResult {
+        module: match env.module {
+            Some(module) => snap.analysis.module_name(module)?,
+            None => None,
+        },
+        active_profiles: env.profiles.clone(),
+        profiles_from: match &env.profiles_from {
+            ide::ProfilesFrom::Default => None,
+            ide::ProfilesFrom::File(source) | ide::ProfilesFrom::Launch(source) => {
+                Some(source.clone())
+            }
+        },
+        imports: env.imports.clone(),
+        properties,
+    })
+}
+
 /// 把分析层的 AOP 目标转成 LSP 位置，按 order / URI / 范围排序后去重。
 /// `springAopMarkers`（`toAdvice`）和 `springAopAdvised` 共用。
 fn aop_targets(

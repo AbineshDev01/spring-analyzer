@@ -208,6 +208,20 @@ can use `${key:default}` placeholders. Client paths can include the server's
 `server.servlet.context-path` prefix. Matching uses the source annotations and works even
 if Spring is absent from the class path.
 
+## Spring configuration values
+
+Hovering a key in `application*.yml` / `.properties`, in `@Value` or
+`Environment.getProperty`, or a `@ConfigurationProperties` field shows the value the
+application gets, which source wins, what it overrides, and what other profiles would set.
+Go to definition lists the winner first. The order is Spring Boot's: values given at start
+(see `java-analyzer/setSpringOverrides` in [editors.md](editors.md)), files in
+`<module>/config/`, then files on the class path; within each, later profiles over earlier
+ones over the plain file, `config/` over the root, `.properties` over `.yml` over `.yaml`,
+and later documents over earlier ones. Profile groups, `spring.profiles.include`,
+`spring.config.activate.on-profile`, `${...}` placeholders and YAML 1.1 values (`yes` is
+`true`, `1.10` is `1.1`) are followed. A library module used by exactly one application is
+seen from that application.
+
 ## Spring bean injection
 
 The analyzer indexes the following workspace declarations as beans.

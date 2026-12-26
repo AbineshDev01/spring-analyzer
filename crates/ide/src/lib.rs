@@ -9,6 +9,7 @@
 mod aop;
 mod aop_markers;
 mod assists;
+mod bean_conditions;
 mod beans;
 mod boot_mains;
 mod change_signature;
@@ -49,6 +50,8 @@ mod scheduled;
 mod signature_help;
 mod signature_tracker;
 mod spring_config;
+mod spring_env;
+mod spring_env_hover;
 mod spring_spel;
 mod structure;
 #[cfg(test)]
@@ -131,8 +134,14 @@ pub use crate::{
         ConfigDeclaration, ConfigDeclarationKind, ConfigDefinition, ConfigKey, ConfigMetadataInfo,
         ConfigUse, ConfigUseKind, ConfigUseSite, SpringConfigAssociations,
     },
+    spring_env::{
+        is_secret, CandidateStatus, EnvironmentProperty, ProfilesFrom, PropertyCandidate,
+        SpringEnvironment,
+    },
     structure::{Fold, FoldKind, StructureNode},
 };
+
+pub use ide_db::spring::canonical as canonical_key;
 
 pub type Cancellable<T> = Result<T, Cancelled>;
 
@@ -423,6 +432,20 @@ impl AnalysisHost {
     }
 }
 
+impl AnalysisHost {
+    /// 换掉启动应用时给的配置（见 [`base_db::SpringOverride`]）。返回有没有变化。
+    pub fn set_spring_overrides(&mut self, overrides: Vec<base_db::SpringOverride>) -> bool {
+        let ws = base_db::workspace(&self.db);
+        if **ws.spring_overrides(&self.db) == overrides {
+            return false;
+        }
+        ws.set_spring_overrides(&mut self.db)
+            .with_durability(salsa::Durability::MEDIUM)
+            .to(Arc::new(overrides));
+        true
+    }
+}
+
 /// 工作区源文件超过这么多时，导入的源码用中等耐久度（见 [`AnalysisHost::apply_change`]）。
 /// 低耐久度下每次编辑后的第一次查询要逐个核对每个文件的几个缓存：一万五千个文件时每次按键
 /// 多出约 10 ms，五千个文件时约 3 ms。
@@ -553,6 +576,24 @@ impl Analysis {
     /// 的全部主类，`@SpringBootApplication` 的排前面。客户端做运行配置时用。
     pub fn spring_boot_main_classes(&self) -> Cancellable<Arc<Vec<BootMainClass>>> {
         self.with_db(|db| boot_mains::boot_main_classes(db))
+    }
+
+    pub fn module_name(&self, module: base_db::ModuleId) -> Cancellable<Option<String>> {
+        self.with_db(|db| {
+            let project = base_db::workspace(db).project(db);
+            project
+                .modules
+                .get(module.0 as usize)
+                .map(|m| m.name.clone())
+        })
+    }
+
+    /// `path`（文件或模块目录）所属的应用按当前 profile 实际得到的配置：每个键谁赢、谁被盖住。
+    pub fn spring_environment(
+        &self,
+        path: &std::path::Path,
+    ) -> Cancellable<Arc<SpringEnvironment>> {
+        self.with_db(|db| spring_env::environment_at(db, path))
     }
 
     /// 测试源码根里的全部 JUnit 测试类（类 + 测试方法的位置）。neotest 适配器和

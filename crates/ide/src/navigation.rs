@@ -307,7 +307,17 @@ pub(crate) fn goto_definition(
     if let Some((placeholder, module)) =
         ide_db::spring::property_reference_at(db, file, position.offset)
     {
-        let targets = ide_db::spring::matching_properties(db, module, &placeholder.key)
+        let mut found = ide_db::spring::matching_properties(db, module, &placeholder.key);
+        // 实际生效的那个在最前面
+        let test = crate::beans::location(db, position.file_id).1;
+        let env = crate::spring_env::environment_for(db, module, test);
+        found.sort_by_key(|property| {
+            let place = Some((property.file_id, property.key_range));
+            env.property(&property.key)
+                .and_then(|p| p.candidates.iter().position(|c| c.location == place))
+                .unwrap_or(usize::MAX)
+        });
+        let targets = found
             .into_iter()
             .map(|property| NavigationTarget {
                 file: NavFile::Source(property.file_id),

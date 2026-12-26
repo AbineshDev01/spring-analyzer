@@ -398,6 +398,8 @@ fn server_capabilities(config: &Config) -> anyhow::Result<serde_json::Value> {
                 <lsp_ext::SpringBeanMarkers as lsp::request::Request>::METHOD,
                 <lsp_ext::SpringBootMainClasses as lsp::request::Request>::METHOD,
                 <lsp_ext::JunitTests as lsp::request::Request>::METHOD,
+                <lsp_ext::SpringEnvironment as lsp::request::Request>::METHOD,
+                <lsp_ext::SetSpringOverrides as lsp::notification::Notification>::METHOD,
                 <lsp_ext::SpringAopMarkers as lsp::request::Request>::METHOD,
                 <lsp_ext::SpringAopAdvised as lsp::request::Request>::METHOD,
                 <lsp_ext::SpringEventMarkers as lsp::request::Request>::METHOD,

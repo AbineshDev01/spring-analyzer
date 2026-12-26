@@ -357,7 +357,68 @@ fn yaml_scalar(value: &str) -> String {
             return out;
         }
     }
-    value.to_owned()
+    yaml_plain(value).unwrap_or_else(|| value.to_owned())
+}
+
+/// 没有引号的标量按 YAML 1.1（SnakeYAML）变成别的类型时，Spring 看到的文本：`yes` 是 `true`，
+/// `1.10` 是 `1.1`，`0644` 是 `420`，`1:30` 是 `90`。文本不变的返回 `None`。
+fn yaml_plain(value: &str) -> Option<String> {
+    let cased = |word: &str| {
+        value == word
+            || value == word.to_uppercase()
+            || value.strip_prefix(|c: char| c.is_ascii_uppercase()) == Some(&word[1..])
+                && value.to_lowercase() == word
+    };
+    if ["yes", "true", "on"].into_iter().any(cased) {
+        return Some("true".to_owned());
+    }
+    if ["no", "false", "off"].into_iter().any(cased) {
+        return Some("false".to_owned());
+    }
+    if value == "~" || cased("null") {
+        return Some(String::new());
+    }
+    let (negative, digits) = match value.strip_prefix(['-', '+']) {
+        Some(rest) => (value.starts_with('-'), rest),
+        None => (false, value),
+    };
+    if !digits.starts_with(|c: char| c.is_ascii_digit()) {
+        return None;
+    }
+    let digits = digits.replace('_', "");
+    let radix = |text: &str, radix| i64::from_str_radix(text, radix).ok();
+    let number = if let Some(hex) = digits.strip_prefix("0x") {
+        radix(hex, 16)?
+    } else if let Some(binary) = digits.strip_prefix("0b") {
+        radix(binary, 2)?
+    } else if digits.len() > 1 && digits.starts_with('0') && !digits.contains('.') {
+        radix(&digits[1..], 8)?
+    } else if digits.contains(':') {
+        let mut total = 0i64;
+        for (i, part) in digits.split(':').enumerate() {
+            let part_value: i64 = part.parse().ok()?;
+            if i > 0 && (part.len() > 2 || part_value > 59) {
+                return None;
+            }
+            total = total.checked_mul(60)?.checked_add(part_value)?;
+        }
+        total
+    } else if let Some((whole, fraction)) = digits.split_once('.') {
+        // 有效数字太多或太大时 Java 用科学计数法，不去模仿
+        let simple = |text: &str| text.bytes().all(|b| b.is_ascii_digit());
+        if !simple(whole) || !simple(fraction) || whole.len() > 7 || digits.len() > 15 {
+            return None;
+        }
+        let number: f64 = digits.parse().ok()?;
+        if number != 0.0 && number < 0.001 {
+            return None;
+        }
+        let sign = if negative { "-" } else { "" };
+        return Some(format!("{sign}{number:?}"));
+    } else {
+        digits.parse().ok()?
+    };
+    Some(if negative { -number } else { number }.to_string())
 }
 
 /// 字符串字面量里的一个 `${key}` / `${key:default}` 占位符。
@@ -941,6 +1002,32 @@ pub fn yaml_indent_unit(text: &str) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 期望值都和 Spring Boot 3.4 实际读到的对过。
+    #[test]
+    fn yaml_plain_scalars_as_spring_sees_them() {
+        for (text, expected) in [
+            ("Yes", "true"),
+            ("yEs", "yEs"),
+            ("OFF", "false"),
+            ("\"yes\"", "yes"),
+            ("1.10", "1.1"),
+            ("1.2.3", "1.2.3"),
+            ("127.0.0.1:80", "127.0.0.1:80"),
+            ("0644", "420"),
+            ("08", "08"),
+            ("1:30", "90"),
+            ("1:75", "1:75"),
+            ("1_000", "1000"),
+            ("0x1F", "31"),
+            ("-3.50", "-3.5"),
+            ("+5", "5"),
+            ("~", ""),
+            ("2024-01-02", "2024-01-02"),
+        ] {
+            assert_eq!(yaml_scalar(text), expected, "{text}");
+        }
+    }
 
     fn collect(text: &str, yaml: bool) -> Vec<(String, String, String)> {
         let mut out = Vec::new();

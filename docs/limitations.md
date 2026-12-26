@@ -97,6 +97,11 @@ reported. The gaps below are known and deliberate trade-offs or not yet implemen
   references in other files; the file-move action moves the file instead, so the package (and its
   references) stay unchanged. The move is offered only when the client supports `RenameFile`
   resource operations and the target directory has no file of the same name.
+- **Spring configuration values**: environment variables of the operating system,
+  `spring.config.import` files, configuration servers, `@PropertySource`, `random.*` and
+  `spring.config.location` are not read. Of the conditions on beans only `@Profile` and
+  `@ConditionalOnProperty` written directly on the class, the `@Bean` method or an enclosing
+  class are evaluated. Navigation keeps every candidate while no profile is set anywhere.
 - **Spring**: only beans defined in workspace sources are seen (so a missing bean is never
   reported); `@Profile` / `@Conditional…`, custom qualifiers and XML / programmatic beans are
   ignored. YAML without anchors or flow syntax; keys below `List<Pojo>` / `Map<String, Pojo>` are

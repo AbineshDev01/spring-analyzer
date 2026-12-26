@@ -11,7 +11,8 @@
 //!
 //! 先按类型找（泛型实参也比较），再按 `@Qualifier` / `@Named`、`@Resource(name = ...)`、
 //! `@Primary` 和字段 / 形参名收窄；`List<Foo>`、`Set<Foo>`、`Map<String, Foo>`、`Foo[]` 收到全部
-//! 候选。只看工作区里的定义：依赖库里自动配置的 Bean 看不到，所以这里不产生诊断。
+//! 候选。`@Profile` / `@ConditionalOnProperty` 不满足的候选排除在外（见
+//! [`crate::bean_conditions`]）。只看工作区里的定义：依赖库里自动配置的 Bean 看不到，所以这里不产生诊断。
 
 use std::{
     collections::{BTreeSet, HashMap},
@@ -27,6 +28,7 @@ use syntax::{
 };
 
 use crate::{
+    bean_conditions::{self, BeanCondition},
     endpoints::{annotations, attribute_strings, literal_concat},
     navigation::{to_nav, NavFile, NavigationTarget},
 };
@@ -88,6 +90,7 @@ struct Bean {
     ty: Ty,
     module: Option<ModuleId>,
     test: bool,
+    conditions: Vec<BeanCondition>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -353,6 +356,7 @@ fn file_beans(db: &dyn Db, file: SourceFile) -> Arc<Vec<Bean>> {
                 ty: Ty::class(class),
                 module: None,
                 test: false,
+                conditions: bean_conditions::conditions_of(decl.syntax()),
             });
         }
         let Some(body) = decl.body() else { continue };
@@ -393,6 +397,7 @@ fn file_beans(db: &dyn Db, file: SourceFile) -> Arc<Vec<Bean>> {
                 ty,
                 module: None,
                 test: false,
+                conditions: bean_conditions::conditions_of(method.syntax()),
             });
         }
     }
@@ -790,19 +795,56 @@ fn target_of(db: &dyn Db, ty: &Ty) -> Option<(Ty, bool)> {
     (!excluded && !inner.contains_unknown()).then_some((inner, multiple))
 }
 
-/// 注入点收到的 Bean。
+/// 注入点在当前 profile 和配置下收到的 Bean，以及因为条件不满足而出局的候选和原因。
+/// 没有一个候选满足条件，或者用户没有定过 profile 而 `strict` 为假时，不排除任何候选。
+fn active_candidates<'a>(
+    db: &dyn Db,
+    point: &InjectionPoint,
+    beans: &'a [Bean],
+    strict: bool,
+) -> (Vec<&'a Bean>, Vec<(&'a Bean, String)>) {
+    let found = typed_candidates(db, point, beans);
+    if found.iter().all(|bean| bean.conditions.is_empty()) {
+        return (narrow(db, point, found), Vec::new());
+    }
+    let env = crate::spring_env::environment_for(db, point.module, point.test);
+    let mut active = Vec::new();
+    let mut inactive = Vec::new();
+    for bean in &found {
+        match bean_conditions::unmet(&bean.conditions, &env) {
+            Some(reason) => inactive.push((*bean, reason)),
+            None => active.push(*bean),
+        }
+    }
+    if strict || (!active.is_empty() && bean_conditions::profiles_known(&env)) {
+        (narrow(db, point, active), inactive)
+    } else {
+        (narrow(db, point, found), Vec::new())
+    }
+}
+
+/// 注入点可能收到的 Bean，不管 profile 和条件（从 Bean 找注入点时用）。
 fn candidates<'a>(db: &dyn Db, point: &InjectionPoint, beans: &'a [Bean]) -> Vec<&'a Bean> {
-    let Some((target, multiple)) = target_of(db, &point.ty) else {
+    narrow(db, point, typed_candidates(db, point, beans))
+}
+
+fn typed_candidates<'a>(db: &dyn Db, point: &InjectionPoint, beans: &'a [Bean]) -> Vec<&'a Bean> {
+    let Some((target, _)) = target_of(db, &point.ty) else {
         return Vec::new();
     };
     let visibility = module_visibility(db);
-    let mut found: Vec<&Bean> = beans
+    beans
         .iter()
         .filter(|bean| {
             visible(&visibility, (point.module, point.test), bean)
                 && hir::is_subtype(db, &bean.ty, &target)
         })
-        .collect();
+        .collect()
+}
+
+/// 按名字、限定符、`@Primary` 收窄类型对得上的候选。
+fn narrow<'a>(db: &dyn Db, point: &InjectionPoint, mut found: Vec<&'a Bean>) -> Vec<&'a Bean> {
+    let multiple = target_of(db, &point.ty).is_some_and(|(_, multiple)| multiple);
     if point.by_name {
         let name = point.resource_name.as_ref().unwrap_or(&point.name);
         let named: Vec<&Bean> = found
@@ -872,7 +914,8 @@ pub(crate) fn injected_beans(db: &dyn Db, def: &Definition) -> Option<Vec<Naviga
     let point = point_of(db, def)?;
     let beans = workspace_beans(db);
     Some(
-        candidates(db, &point, &beans)
+        active_candidates(db, &point, &beans, false)
+            .0
             .into_iter()
             .filter_map(|bean| to_nav(db, &bean.def))
             .collect(),
@@ -927,9 +970,12 @@ pub struct BeanMarker {
     pub targets: Vec<BeanMarkerTarget>,
 }
 
-/// 注入点的候选 Bean，以及这些边是否确定（与 [`candidates`] 同一套规则）。
-fn matched<'a>(db: &dyn Db, point: &InjectionPoint, beans: &'a [Bean]) -> (Vec<&'a Bean>, bool) {
-    let found = candidates(db, point, beans);
+/// 注入点的候选 Bean（`found`）确定了没有。
+fn resolved<'a>(
+    db: &dyn Db,
+    point: &InjectionPoint,
+    found: Vec<&'a Bean>,
+) -> (Vec<&'a Bean>, bool) {
     let multiple = target_of(db, &point.ty).is_some_and(|(_, multiple)| multiple);
     let resolved = multiple || found.len() == 1;
     (found, resolved)
@@ -952,7 +998,8 @@ pub(crate) fn bean_markers(db: &dyn Db, file: SourceFile) -> Vec<BeanMarker> {
             test,
             ..point.clone()
         };
-        let (found, resolved) = matched(db, &point, &beans);
+        let (found, resolved) =
+            resolved(db, &point, active_candidates(db, &point, &beans, false).0);
         // 落点和 `injected_beans`（跳转到实现）一样取自定义本身
         let targets: Vec<BeanMarkerTarget> = found
             .into_iter()
@@ -1009,7 +1056,7 @@ pub(crate) fn bean_markers(db: &dyn Db, file: SourceFile) -> Vec<BeanMarker> {
             {
                 continue;
             }
-            let (found, resolved) = matched(db, point, &beans);
+            let (found, resolved) = resolved(db, point, candidates(db, point, &beans));
             for candidate in found {
                 if let Some(&i) = index.get(&candidate.def) {
                     let owner = class_data(db, point.owner).map(|d| d.name.to_string());
@@ -1057,22 +1104,44 @@ fn label(db: &dyn Db, bean: &Bean) -> String {
 pub(crate) fn hover_lines(db: &dyn Db, def: &Definition) -> Option<String> {
     if let Some(point) = point_of(db, def) {
         let beans = workspace_beans(db);
-        let found = candidates(db, &point, &beans);
-        if found.is_empty() {
+        let (found, inactive) = active_candidates(db, &point, &beans, true);
+        if found.is_empty() && inactive.is_empty() {
             return None;
         }
-        let mut lines = vec![base_db::tr!("注入的 Bean：", "Injected beans:")];
-        for bean in found {
-            lines.push(format!("`{}` → `{}`", bean.names[0], label(db, bean)));
+        let line = |bean: &Bean| format!("`{}` → `{}`", bean.names[0], label(db, bean));
+        let mut lines = Vec::new();
+        if !found.is_empty() {
+            lines.push(base_db::tr!("注入的 Bean：", "Injected beans:"));
+            lines.extend(found.into_iter().map(line));
+        }
+        if !inactive.is_empty() {
+            let env = crate::spring_env::environment_for(db, point.module, point.test);
+            let profiles = env.profiles.join("`, `");
+            lines.push(base_db::tr!(
+                "没有注册的（profile：`{profiles}`）：",
+                "Not registered with profile `{profiles}`:"
+            ));
+            for (bean, reason) in inactive {
+                lines.push(format!("{} — `{reason}`", line(bean)));
+            }
         }
         return Some(lines.join("  \n"));
     }
     let bean = bean_of(db, def)?;
     let names = bean.names.join("`, `");
-    Some(base_db::tr!(
-        "Spring Bean `{names}`",
-        "Spring bean `{names}`"
-    ))
+    let mut line = base_db::tr!("Spring Bean `{names}`", "Spring bean `{names}`");
+    if !bean.conditions.is_empty() {
+        let (module, test) = location(db, bean.file_id);
+        let env = crate::spring_env::environment_for(db, module, test);
+        if let Some(reason) = bean_conditions::unmet(&bean.conditions, &env) {
+            let profiles = env.profiles.join("`, `");
+            line.push_str(&base_db::tr!(
+                "，没有注册（profile：`{profiles}`）：`{reason}`",
+                ", not registered with profile `{profiles}`: `{reason}`"
+            ));
+        }
+    }
+    Some(line)
 }
 
 #[cfg(test)]
