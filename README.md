@@ -23,6 +23,10 @@
   your own composed annotations: highlighting, completion, diagnostics, hover and navigation.
 - **AOP pointcuts** in `@Around`, `@Before`, `@Pointcut` and friends, with the same editor features.
 - **JPQL and SQL** in `@Query` and `@NamedQuery`: highlighting, completion and checks against your entities.
+- **Native SQL**, in `@Query` and in `.sql` files: syntax errors, and tables and columns that do not exist,
+  checked against your Flyway migrations or, through an editor client, the connected database.
+- **Resolved Spring configuration**: hover a key to see the value that wins under the active profiles and
+  what it overrides. Injected beans follow `@Profile` and `@ConditionalOnProperty`.
 - **Web bindings and cron**: path variables and `@Scheduled` expressions are checked.
 - **Requests for running apps and tests**: Spring Boot main classes, JUnit tests, and the build order of
   Maven modules, so an editor can offer IntelliJ-style run configurations.
@@ -86,6 +90,7 @@ the build files cannot describe can be configured with a `java-analyzer.toml`. S
 | | |
 |---|---|
 | [SpEL and Spring expressions](docs/spel-framework-coverage.md) | What this fork adds to the analysis, annotation by annotation |
+| [SQL and the database schema](docs/database.md) | What is checked in SQL, and against what |
 | [Run configurations and tests](docs/run-configurations.md) | How the Neovim client runs, debugs and tests Spring Boot apps |
 | [Features](docs/features.md) | Everything the upstream server does, by area |
 | [Editors](docs/editors.md) | VS Code, Neovim, Helix, Zed, Claude Code and the debugger |
