@@ -254,8 +254,13 @@ injection point to see its beans, or on a bean declaration to see its name. Find
 on a bean to see its injection points. For constructor injection the results list the
 parameter once, even when it initializes a field.
 
+Beans whose `@Profile` or `@ConditionalOnProperty` does not hold under the
+[resolved configuration](#spring-configuration-values) are left out; hover lists them with
+the reason. While no profile is set anywhere, or when no candidate would be left,
+navigation keeps them all.
+
 Bean matching is limited to workspace source declarations. Library auto-configuration,
-profiles, conditional bean activation, custom qualifiers, and XML or programmatic bean
+other conditions, custom qualifiers, and XML or programmatic bean
 registration are outside this analysis. The server therefore omits missing and ambiguous
 bean diagnostics.
 

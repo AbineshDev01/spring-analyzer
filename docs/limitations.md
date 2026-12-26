@@ -103,7 +103,7 @@ reported. The gaps below are known and deliberate trade-offs or not yet implemen
   `@ConditionalOnProperty` written directly on the class, the `@Bean` method or an enclosing
   class are evaluated. Navigation keeps every candidate while no profile is set anywhere.
 - **Spring**: only beans defined in workspace sources are seen (so a missing bean is never
-  reported); `@Profile` / `@Conditional…`, custom qualifiers and XML / programmatic beans are
+  reported); custom qualifiers and XML / programmatic beans are
   ignored. YAML without anchors or flow syntax; keys below `List<Pojo>` / `Map<String, Pojo>` are
   not completed or checked. HTTP client interfaces are linked to shared contracts by simple name.
 - **Projects**: Java analysis covers source files, while Gradle scripts are used for project
